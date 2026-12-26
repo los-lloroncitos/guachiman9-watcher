@@ -35,6 +35,9 @@ revisa GitHub cada 15 minutos en horario activo y **solo avisa cuando hay algo a
    - `ci_green`, `merged`, `closed`, `pr_opened` – informativos
    - `review_comments` – comentarios nuevos (generales, de review o inline). Informativo,
      salvo que el modelo local lo clasifique como **bloqueante**.
+   - `agent_pr_review` – un PR del agente (rama `agente/<n>-<slug>`) tiene código nuevo y su CI
+     ya terminó, en verde o en rojo, también si es borrador (**accionable**). Es el pedido de
+     revisión para Tito. Ver [PRs del agente: pedido de revisión](#prs-del-agente-pedido-de-revisión).
 4. Para CI en rojo (log del run fallido, recortado; si el log venció usa pasos fallidos y anotaciones)
    y para comentarios, le pide al **modelo local** un resumen de 2-3 líneas en español y una
    clasificación `bloqueante | menor | informativo`. Se manda `"reasoning_effort": "none"`
@@ -192,6 +195,62 @@ python3 -m unittest -v test_watcher   # datos simulados, sin red
  "summary": "TestFoo falla: esperaba 3 y obtuvo 4...", "classification": "bloqueante",
  "llm": true, "actionable": true}
 ```
+
+Todos los eventos llevan además `head_ref`, la rama del PR (por ejemplo `agente/195-feature-flags-para-la-musica`).
+
+### PRs del agente: pedido de revisión
+
+El agente de issues abre PRs desde ramas `agente/<n>-<slug>`, a veces en borrador con una sección
+«⚠️ Trabajo incompleto». Para que Tito los revise sin que nadie se lo pida a mano, el watcher manda
+**un** `agent_pr_review` por cada commit (`head SHA`) de esos PRs, recién cuando **todos** los checks
+de ese commit terminaron (verde o rojo). Si el CI sigue corriendo, o GitHub todavía no creó checks
+para el commit, espera a la próxima vuelta.
+
+```mermaid
+flowchart LR
+    A["PR con rama agente/..."] --> B{"¿SHA ya avisado?"}
+    B -->|sí| Z["nada"]
+    B -->|no| C{"¿CI terminado?"}
+    C -->|no| W["esperar la próxima vuelta"]
+    C -->|sí| D["agent_pr_review<br/>(reemplaza ci_red, ci_green<br/>y ready_to_merge)"]
+    D --> E["guardar el SHA en state.json<br/>(agent_review_notified)"]
+```
+
+- En los PRs del agente **no** se mandan `ci_red`, `ci_green` ni `ready_to_merge`: los reemplaza
+  `agent_pr_review`, porque es el revisor quien decide. `changes_requested`, `conflict`,
+  `review_comments` y `merged` siguen igual.
+- Los SHA ya avisados se guardan en `data/state.json` bajo `agent_review_notified`, así un reinicio
+  no reenvía avisos. Un push nuevo (otro SHA) genera otro aviso.
+- **Primera vuelta después de actualizar:** el `state.json` viejo no tiene esa clave. El watcher marca
+  como vistos los SHA actuales de los PRs del agente, salvo los abiertos tocados en las últimas 2 horas,
+  que reciben su aviso (cuando termine su CI). Así no llega una tanda de avisos viejos.
+- Una instalación nueva (sin `state.json`) marca como vistos todos los PRs del agente existentes.
+
+```json
+{"events": [{
+  "pr": 287, "title": "enhancement(audio): feature flags para la música (#195)",
+  "url": "https://github.com/los-lloroncitos/guachiman9/pull/287",
+  "head_ref": "agente/195-feature-flags-para-la-musica",
+  "type": "agent_pr_review",
+  "detail": "PR del agente con codigo nuevo (a6970d0) y CI terminado en verde: pedir revision",
+  "head_sha": "a6970d0", "is_draft": false, "ci": "verde", "issue": 195,
+  "motivos_incompletos": [], "files_changed": 5,
+  "summary": "PR del agente con codigo nuevo (a6970d0) y CI terminado en verde: pedir revision",
+  "classification": "menor", "llm": false,
+  "ts": "2026-12-26T22:00:00+00:00", "repo": "los-lloroncitos/guachiman9", "actionable": true
+}]}
+```
+
+| Campo | Qué trae |
+|---|---|
+| `head_sha` | Commit del PR, abreviado a 7 caracteres |
+| `is_draft` | `true` si el PR está en borrador |
+| `ci` | `"verde"`, o `"rojo: <checks fallidos>"` |
+| `issue` | Número del issue: de `Closes #n` (o `Fixes`/`Resolves`) del cuerpo; si no está, de la rama `agente/<n>-...` |
+| `motivos_incompletos` | Viñetas bajo «Trabajo incompleto» del cuerpo (hasta 10, cada una recortada a 200 caracteres); `[]` si no hay |
+| `files_changed` | Cantidad de archivos cambiados |
+| `head_ref` | Rama del PR |
+
 
 ## Webhook
 

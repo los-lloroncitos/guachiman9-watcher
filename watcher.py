@@ -25,7 +25,10 @@ from zoneinfo import ZoneInfo
 # Si falla, se pide sin ese campo y el CI se lee desde la API de Actions.
 PR_FIELDS_BASE = (
     "number,title,state,mergeable,mergeStateStatus,reviewDecision,"
-    "latestReviews,comments,reviews,updatedAt,mergedAt,closedAt,isDraft,url,headRefOid"
+    "latestReviews,comments,reviews,updatedAt,mergedAt,closedAt,isDraft,url,headRefOid,"
+    # headRefName: saber si el PR viene del agente (rama agente/<n>-<slug>).
+    # body y changedFiles: solo se usan en el aviso de revision de PRs del agente.
+    "headRefName,body,changedFiles"
 )
 PR_FIELDS = PR_FIELDS_BASE.replace("reviewDecision,", "reviewDecision,statusCheckRollup,", 1)
 
@@ -33,7 +36,19 @@ FAIL_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STA
 OK_CONCLUSIONS = {"SUCCESS", "NEUTRAL", "SKIPPED"}
 
 # Tipos de evento que despiertan al bot (webhook). El resto solo se registra.
-ACTIONABLE_TYPES = {"ci_red", "changes_requested", "conflict", "ready_to_merge"}
+ACTIONABLE_TYPES = {"ci_red", "changes_requested", "conflict", "ready_to_merge", "agent_pr_review"}
+
+# El agente de issues abre sus PRs desde ramas agente/<n>-<slug>.
+AGENT_BRANCH_PREFIX = "agente/"
+# Clave de state.json donde guardamos, por PR del agente, los SHA que ya avisamos para revision.
+AGENT_NOTIFIED_KEY = "agent_review_notified"
+# Al actualizar, un PR del agente tocado hace menos de estas horas si recibe su aviso;
+# los mas viejos se dan por vistos para no inundar al revisor con PRs que ya conoce.
+AGENT_SEED_RECENT_HOURS = 2
+# Para los PRs del agente, agent_pr_review reemplaza estos avisos: decide el revisor.
+AGENT_REPLACED_TYPES = {"ci_red", "ci_green", "ready_to_merge"}
+MOTIVO_MAX_CHARS = 200
+MOTIVOS_MAX = 10
 
 
 def env(name: str, default: str = "") -> str:
@@ -293,10 +308,13 @@ def summarize_pr(cfg: Config, pr: dict, with_inline: bool = True) -> dict:
         "ci": ci_status(pr),
         "failed_checks": [c.get("name") or c.get("context") for c in pr.get("statusCheckRollup") or [] if check_result(c) == "failure"],
         "headRefOid": pr.get("headRefOid"),
+        "headRefName": pr.get("headRefName") or "",
+        "changedFiles": pr.get("changedFiles"),
         "comment_ids": sorted(i["id"] for i in comments),
         "updatedAt": pr.get("updatedAt"),
         "_comments": comments,
         "_raw": pr,
+        "_body": pr.get("body") or "",
     }
 
 
@@ -323,11 +341,12 @@ def load_state(cfg: Config) -> dict | None:
         return None
 
 
-def save_state(cfg: Config, snapshot: dict[str, dict]) -> None:
+def save_state(cfg: Config, snapshot: dict[str, dict], extra: dict | None = None) -> None:
     clean = {k: {kk: vv for kk, vv in v.items() if not kk.startswith("_")} for k, v in snapshot.items()}
     tmp = cfg.state_path + ".tmp"
+    data = {"savedAt": dt.datetime.now(dt.timezone.utc).isoformat(), "prs": clean, **(extra or {})}
     with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"savedAt": dt.datetime.now(dt.timezone.utc).isoformat(), "prs": clean}, f, ensure_ascii=False, indent=1)
+        json.dump(data, f, ensure_ascii=False, indent=1)
     os.replace(tmp, cfg.state_path)
 
 
@@ -335,7 +354,8 @@ def save_state(cfg: Config, snapshot: dict[str, dict]) -> None:
 
 def diff_pr(prev: dict | None, cur: dict) -> list[dict]:
     events: list[dict] = []
-    base = {"pr": cur["number"], "title": cur["title"], "url": cur["url"]}
+    # head_ref va en todos los eventos: quien recibe el aviso sabe si el PR es del agente.
+    base = {"pr": cur["number"], "title": cur["title"], "url": cur["url"], "head_ref": cur.get("headRefName") or ""}
 
     def add(kind: str, detail: str, **extra) -> None:
         events.append({**base, "type": kind, "detail": detail, **extra})
@@ -400,6 +420,145 @@ def prev_as_summary(prev: dict) -> dict:
         "mergeable": prev.get("mergeable"),
         "ci": prev.get("ci"),
     }
+
+
+# ---------------------------------------------------------------- PRs del agente
+
+def is_agent_pr(s: dict) -> bool:
+    return (s.get("headRefName") or "").startswith(AGENT_BRANCH_PREFIX)
+
+
+def parse_issue_number(body: str, head_ref: str) -> int | None:
+    """Issue que resuelve el PR: primero 'Closes #n' del cuerpo; si no esta, el numero de la rama agente/<n>-..."""
+    m = re.search(r"\b(?:closes|fixes|resolves)\s*:?\s+#?(\d+)", body or "", flags=re.I)
+    if not m:
+        m = re.match(rf"{re.escape(AGENT_BRANCH_PREFIX)}(\d+)(?:-|$)", head_ref or "")
+    return int(m.group(1)) if m else None
+
+
+def incomplete_reasons(body: str) -> list[str]:
+    """Vinetas bajo 'Trabajo incompleto' del cuerpo (solo en PRs borrador del agente).
+
+    Se corta en el siguiente titulo '## ' o en '<details>' (ahi empieza el log de la falla,
+    cuyas lineas no son motivos). Las vinetas de los logs del agente tampoco cuentan.
+    """
+    lines = (body or "").splitlines()
+    start = next((i for i, ln in enumerate(lines) if "trabajo incompleto" in ln.lower()
+                  and (ln.lstrip().startswith("#") or ln.lstrip().startswith("**"))), None)
+    if start is None:
+        return []
+    reasons: list[str] = []
+    in_code = False
+    for ln in lines[start + 1:]:
+        st = ln.strip()
+        if st.startswith("\x60\x60\x60"):
+            in_code = not in_code
+            continue
+        if in_code:
+            continue
+        if st.startswith("## ") or st.startswith("<details"):
+            break
+        if st.lower().startswith("logs del agente"):
+            break
+        m = re.match(r"[-*]\s+(.*)", st)
+        if m:
+            text = m.group(1).strip()
+            if len(text) > MOTIVO_MAX_CHARS:
+                text = text[:MOTIVO_MAX_CHARS - 1].rstrip() + "…"
+            reasons.append(text)
+    return reasons[:MOTIVOS_MAX]
+
+
+def ci_finished(ci: str) -> bool:
+    # "none" = GitHub todavia no creo checks para ese commit (o el token no los ve): esperamos,
+    # porque si avisaramos ahora el SHA quedaria marcado y nunca llegaria el aviso con el CI real.
+    return ci in ("success", "failure")
+
+
+def ci_label(cur: dict) -> str:
+    if cur["ci"] == "failure":
+        failed = [c for c in cur.get("failed_checks") or [] if c]
+        return "rojo" + (": " + ", ".join(failed) if failed else "")
+    return "verde"
+
+
+def agent_review_event(cur: dict) -> dict:
+    head_ref = cur.get("headRefName") or ""
+    sha = (cur.get("headRefOid") or "")[:7]
+    ci = ci_label(cur)
+    draft = " (borrador)" if cur["isDraft"] else ""
+    return {
+        "pr": cur["number"], "title": cur["title"], "url": cur["url"], "head_ref": head_ref,
+        "type": "agent_pr_review",
+        "detail": f"PR del agente{draft} con codigo nuevo ({sha}) y CI terminado en {ci}: pedir revision",
+        "head_sha": sha,
+        "is_draft": cur["isDraft"],
+        "ci": ci,
+        "issue": parse_issue_number(cur.get("_body", ""), head_ref),
+        "motivos_incompletos": incomplete_reasons(cur.get("_body", "")),
+        "files_changed": cur.get("changedFiles"),
+    }
+
+
+def parse_gh_time(value: str | None) -> dt.datetime | None:
+    try:
+        t = dt.datetime.fromisoformat((value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def seed_agent_notified(cfg: Config, current: dict[str, dict], now: dt.datetime | None = None) -> dict[str, list[str]]:
+    """Primera vuelta despues de actualizar: marcar como vistos los SHA actuales de los PRs del agente.
+
+    Excepcion: PRs del agente abiertos y tocados en las ultimas AGENT_SEED_RECENT_HOURS horas,
+    que quedan sin marcar para que reciban su aviso (uno solo) cuando termine su CI.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    notified: dict[str, list[str]] = {}
+    recientes = []
+    for num, cur in current.items():
+        if not is_agent_pr(cur) or not cur.get("headRefOid"):
+            continue
+        upd = parse_gh_time(cur.get("updatedAt"))
+        if cur["state"] == "OPEN" and upd is not None and now - upd <= dt.timedelta(hours=AGENT_SEED_RECENT_HOURS):
+            recientes.append(num)
+            continue
+        notified[num] = [cur["headRefOid"]]
+    log(cfg, f"actualizacion: aviso de revision de PRs del agente; marco como vistos {len(notified)} PR(s) del agente"
+             + (f"; recientes (menos de {AGENT_SEED_RECENT_HOURS} h), se avisaran: "
+                + ", ".join("#" + n for n in recientes) if recientes else ""))
+    return notified
+
+
+def collect_agent_reviews(cfg: Config, current: dict[str, dict], notified: dict[str, list[str]]) -> list[dict]:
+    """Un agent_pr_review por cada SHA nuevo de un PR abierto del agente, cuando su CI termino."""
+    events = []
+    for num, cur in current.items():
+        if cur["state"] != "OPEN" or not is_agent_pr(cur):
+            continue
+        sha = cur.get("headRefOid") or ""
+        if not sha or sha in notified.get(num, []):
+            continue
+        if not ci_finished(cur["ci"]):
+            log(cfg, f"PR del agente #{num} ({sha[:7]}): CI {cur['ci']}, espero a que termine para pedir revision")
+            continue
+        events.append(agent_review_event(cur))
+        notified.setdefault(num, []).append(sha)
+        log(cfg, f"PR del agente #{num}: codigo nuevo {sha[:7]} con CI terminado ({ci_label(cur)}); pido revision")
+    return events
+
+
+def drop_replaced_for_agent(cfg: Config, events: list[dict], current: dict[str, dict]) -> list[dict]:
+    """Saca ci_red, ci_green y ready_to_merge de los PRs del agente: agent_pr_review los reemplaza."""
+    kept = []
+    for ev in events:
+        cur = current.get(str(ev["pr"]))
+        if cur is not None and is_agent_pr(cur) and ev["type"] in AGENT_REPLACED_TYPES:
+            log(cfg, f"PR del agente #{ev['pr']}: omito {ev['type']} (lo reemplaza el aviso de revision agent_pr_review)")
+            continue
+        kept.append(ev)
+    return kept
 
 
 # ---------------------------------------------------------------- LLM
@@ -603,9 +762,22 @@ def run_cycle(cfg: Config, dry_run: bool = False) -> list[dict]:
     current = {num: summarize_pr(cfg, pr) for num, pr in fetched.items()}
 
     if state is None and not cfg.notify_baseline:
-        save_state(cfg, current)
+        # Instalacion nueva: los PRs del agente que ya existen se dan por vistos.
+        seen = {num: [c["headRefOid"]] for num, c in current.items() if is_agent_pr(c) and c.get("headRefOid")}
+        save_state(cfg, current, {AGENT_NOTIFIED_KEY: seen})
         log(cfg, f"primera ejecucion: estado inicial guardado ({len(current)} PRs), sin avisos")
         return []
+
+    # Estado guardado por una version anterior (sin la clave): primera vuelta despues de actualizar.
+    upgrading = state is not None and AGENT_NOTIFIED_KEY not in state
+    if upgrading:
+        notified = seed_agent_notified(cfg, current)
+    elif state is None:
+        # NOTIFY_BASELINE=true en una instalacion nueva: igual no pedimos revision de PRs viejos del agente.
+        notified = {num: [c["headRefOid"]] for num, c in current.items() if is_agent_pr(c) and c.get("headRefOid")}
+    else:
+        notified = {k: list(v) for k, v in (state.get(AGENT_NOTIFIED_KEY) or {}).items()}
+    extra = lambda: {AGENT_NOTIFIED_KEY: notified}
 
     # Atajo: si updatedAt no cambio en ningun PR, no hay nada nuevo.
     if state is not None:
@@ -614,15 +786,26 @@ def run_cycle(cfg: Config, dry_run: bool = False) -> list[dict]:
             # mergeable puede cambiar sin tocar updatedAt (p.ej. la base avanzo): lo revisamos igual abajo solo si difiere
             if all(prev_prs.get(n, {}).get("mergeable") == c["mergeable"] for n, c in current.items()) and \
                     all(prev_prs.get(n, {}).get("ci") == c["ci"] for n, c in current.items()):
-                log(cfg, f"sin cambios ({sum(1 for c in current.values() if c['state']=='OPEN')} PRs abiertos)")
-                return []
+                # Aunque nada cambio, puede quedar un SHA del agente sin avisar (p. ej. uno reciente
+                # que estaba con el CI pendiente en la vuelta de actualizacion).
+                pending_agent = any(
+                    c["state"] == "OPEN" and is_agent_pr(c) and c.get("headRefOid")
+                    and c["headRefOid"] not in notified.get(n, [])
+                    for n, c in current.items()
+                )
+                if not pending_agent:
+                    save_state(cfg, {**prev_prs, **current}, extra())
+                    log(cfg, f"sin cambios ({sum(1 for c in current.values() if c['state']=='OPEN')} PRs abiertos)")
+                    return []
 
     events: list[dict] = []
     for num, cur in current.items():
         events.extend(diff_pr(prev_prs.get(num), cur))
+    events = drop_replaced_for_agent(cfg, events, current)
+    events.extend(collect_agent_reviews(cfg, current, notified))
 
     if not events:
-        save_state(cfg, {**prev_prs, **current})
+        save_state(cfg, {**prev_prs, **current}, extra())
         log(cfg, f"sin cambios relevantes ({sum(1 for c in current.values() if c['state']=='OPEN')} PRs abiertos)")
         return []
 
@@ -656,7 +839,7 @@ def run_cycle(cfg: Config, dry_run: bool = False) -> list[dict]:
         else:
             send_webhook(cfg, actionable)
 
-    save_state(cfg, {**prev_prs, **current})
+    save_state(cfg, {**prev_prs, **current}, extra())
     return events
 
 
