@@ -363,7 +363,7 @@ El archivo guarda además la rama, la cantidad de intentos y el estado (`in_prog
    es retomable, no está trabado. Retomar no cuenta para el límite diario.
    Un issue `agente:en-curso` **sin** checkpoint se saltea (no sabemos desde dónde seguir).
 3. Toma **un solo issue por vez** y lo marca `agente:en-curso`.
-4. Clona o actualiza el repo en `data/agent/repo`, crea `agente/<n>-<slug>` desde el último `main`
+4. Clona o actualiza el repo en la carpeta propia del issue, `data/agent/work/issue-<n>`, crea `agente/<n>-<slug>` desde el último `main`
    y le pasa a Aider el título, la descripción y los comentarios del issue, más las convenciones.
 5. Antes de **cada** commit (WIP, arreglos, rescates y publicación) sanea tanto lo pendiente como lo ya
    commiteado en la rama (`origin/main...HEAD`): elimina o reubica rutas sospechosas, aplica `gofmt -w` a
@@ -454,6 +454,7 @@ flowchart LR
 | `agent/guachiman_agent/github.py` | Interacción con `gh`: labels, plantilla de PR, tope `MAX_OPEN_PRS` y `vigilar_ci`. |
 | `agent/guachiman_agent/reporte.py` | Genera el reporte Markdown de cada corrida en `data/agent/runs/`. |
 | `agent/guachiman_agent/trazas.py` | Trazas opcionales hacia Arize Phoenix: span raíz por corrida, spans por etapa y por llamada a Aider. |
+| `agent/guachiman_agent/candado.py` | Candado global de corridas (`data/agent/run.lock`) y carpeta de trabajo propia por issue (`data/agent/work/issue-<n>`). |
 | `agent/guachiman_agent/aider_otel.py` | Arranque de Aider con el instrumentador de litellm, para ver sus llamadas al LLM dentro de la traza. |
 
 ### Cómo leer una run
@@ -545,9 +546,43 @@ Variables: `AGENT_TRACING` (`false` por defecto), `PHOENIX_COLLECTOR_ENDPOINT` (
 si la definís sin definir `AGENT_TRACING`, también prende las trazas), `PHOENIX_PROJECT_NAME` (`guachiman9-agente`)
 y `PHOENIX_UI_URL` (`http://localhost:6006`, solo para el link del reporte).
 
+### Una corrida a la vez: candado y carpeta por issue
+
+El servicio `agent` (polling) y una corrida manual `docker compose run --rm agent --issue N`
+comparten el volumen `./data`. El 26/12/2026 una corrida manual de #195 entró mientras el
+polling trabajaba #176, y archivos de #176 terminaron en el PR de #195. Para que no vuelva a pasar
+hay dos defensas, en `agent/guachiman_agent/candado.py`:
+
+1. **Candado global** en `data/agent/run.lock`, con `flock` del sistema operativo. Se toma al
+   empezar cada ciclo, antes de recuperar cortes o vigilar el CI, y se suelta al terminar.
+   - Una corrida manual (`--issue N`) **espera** y lo cuenta en el log:
+     `candado: hay otra corrida del agente en curso (PID ..., issue #176 ...); espero a que termine`.
+   - El polling (el loop o `--once` sin `--issue`) **saltea el ciclo** y prueba en la próxima vuelta.
+   - Si el proceso que tenía el candado muere, el sistema lo suelta solo. Si el archivo quedó con
+     datos de un dueño viejo (PID muerto o más de `ISSUE_TIMEOUT_MINUTES` + 30 min), se toma igual y
+     se avisa. Si el candado parece viejo pero sigue tomado, se avisa y **no** se lo saca a la fuerza.
+   - En el archivo queda quién lo tiene (PID, contenedor, hora, issue), solo para los logs.
+2. **Una carpeta por issue**: `data/agent/work/issue-<n>` es un clon propio. Aunque alguien se
+   saltee el candado, dos issues no comparten archivos ni índice de git. Elegimos clones separados
+   y no `git worktree` porque el worktree comparte el `.git` del clon principal y lo deja como
+   archivo, lo que obligaría a cambiar varias partes del agente. La primera vez, el clon del issue
+   se copia del clon viejo compartido `data/agent/repo` si existe (rápido, sin bajar de GitHub) y
+   después se actualiza con `git fetch`. El clon viejo ya no se usa para trabajar; se puede borrar
+   cuando no haga falta.
+
+```mermaid
+flowchart TD
+    M["corrida manual<br/>--issue N"] --> L{"¿candado<br/>run.lock libre?"}
+    P["polling<br/>cada 15 min"] --> L
+    L -->|sí| W["carpeta propia<br/>data/agent/work/issue-N"]
+    L -->|"no, manual"| E["espera y avisa en el log"] --> L
+    L -->|"no, polling"| S["saltea el ciclo"]
+    W --> I["procesar el issue"]
+```
+
 ### Decisiones de diseño y límites
 
-- **Un issue a la vez.** Es más fácil de seguir (para aprender y para depurar), no compite
+- **Un issue a la vez, garantizado por un candado.** Es más fácil de seguir (para aprender y para depurar), no compite
   por CPU/RAM con el watcher y el nightly en una Mac de 16 GB, y evita que dos ramas del
   agente choquen entre sí.
 - **Topes de costo.** `MAX_ISSUES_PER_DAY` (3) limita cuántos issues arranca por día.
@@ -621,7 +656,7 @@ docker compose run --rm agent --issue 195 \
   --decision "audio.music apagada por defecto (MusicEnabled() devuelve false sin override), quitar TODO(Samuel), documentar en la tabla de flags del README y cablear en cmd/client/audio"
 ```
 
-`--dry-run` deja la rama `agente/<n>-<slug>` y los commits en `data/agent/repo` para revisarlos,
+`--dry-run` deja la rama `agente/<n>-<slug>` y los commits en `data/agent/work/issue-<n>` para revisarlos,
 y al final imprime `DRY RUN: no se hizo push ni PR` junto con lo que hubiera hecho.
 
 Al terminar cualquier corrida, mirá el resumen al final de la salida o en el log:

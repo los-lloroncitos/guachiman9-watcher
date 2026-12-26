@@ -92,6 +92,10 @@ def ensure_clone(cfg: Config) -> None:
     os.makedirs(cfg.agent_dir, exist_ok=True)
     url = f"https://github.com/{cfg.repo}.git"
     if not os.path.isdir(os.path.join(cfg.repo_dir, ".git")):
+        # Carpeta por issue: si hay un clon viejo compartido, lo copiamos en vez de bajarlo.
+        from . import candado
+        candado.sembrar_desde_clon_compartido(cfg)
+    if not os.path.isdir(os.path.join(cfg.repo_dir, ".git")):
         log(cfg, f"clono {cfg.repo} en {cfg.repo_dir}")
         # El helper de credenciales tiene que estar ya en el clone: si no, git pide usuario y falla sin TTY.
         proc = config.run(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",

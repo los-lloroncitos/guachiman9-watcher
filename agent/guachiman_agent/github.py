@@ -573,6 +573,9 @@ def arreglar_ci(cfg: Config, w: dict, failed: list[dict], dry_run: bool) -> None
     branch = w["branch"]
     assert_agent_branch(branch)
     deadline = Deadline(cfg.issue_timeout_min)
+    # El arreglo de CI tambien trabaja en la carpeta propia del issue de ese PR.
+    from . import candado
+    candado.usar_carpeta_del_issue(cfg, int(w["issue"]))
     ensure_clone(cfg)
     git(cfg, "fetch", "--prune", "origin", timeout=600)
     git(cfg, "checkout", "--force", "-B", branch, f"origin/{branch}")

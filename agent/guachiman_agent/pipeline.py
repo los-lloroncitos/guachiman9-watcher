@@ -4,7 +4,7 @@ Este archivo existe para que cualquiera (por ejemplo, alumnos de AI Engineering)
 entender el flujo completo sin bucear en 2.500 líneas: cada paso delega en `etapas.py`."""
 from __future__ import annotations
 
-from . import checkpoints, config, etapas, git_ops, github, prompts
+from . import candado, checkpoints, config, etapas, git_ops, github, prompts
 from .checkpoints import Interrupted
 from .config import AgentError, Config, LABEL_DOING, LABEL_FAIL, SafetyError, log, now_local, redact, tail
 
@@ -15,6 +15,9 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
     n = int(issue["number"])
     decs = prompts.cargar_decisiones_samuel(cfg, n, decisions)
     continue_branch = (issue.get("_continue_branch") or "") if not restart else ""
+
+    # 0. Carpeta propia del issue: aunque otra corrida se saltee el candado, no comparte archivos.
+    candado.usar_carpeta_del_issue(cfg, n)
 
     # 1. Cargar o iniciar checkpoint (retomar ahorra tokens; --restart arranca de cero).
     if restart:
@@ -81,8 +84,22 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
 
 
 def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, restart: bool = False,
-              decisions: list[str] | None = None) -> None:
-    """Un ciclo completo: recupera cortes, vigila CI de PRs propios, busca un issue y lo procesa."""
+              decisions: list[str] | None = None, polling: bool = False) -> None:
+    """Un ciclo completo: recupera cortes, vigila CI de PRs propios, busca un issue y lo procesa.
+
+    Antes de tocar nada toma el candado global (data/agent/run.lock): nunca hay dos corridas
+    a la vez. En polling, si esta ocupado, saltea el ciclo; una corrida manual espera."""
+    lock = candado.CandadoCorrida(cfg, modo="polling" if polling else "manual", issue=only)
+    if not lock.tomar(esperar=not polling):
+        return
+    try:
+        _run_cycle_con_candado(cfg, dry_run, only, restart, decisions, lock)
+    finally:
+        lock.soltar()
+
+
+def _run_cycle_con_candado(cfg: Config, dry_run: bool, only: int | None, restart: bool,
+                          decisions: list[str] | None, lock: candado.CandadoCorrida) -> None:
     checkpoints.install_signal_handlers()
     state = checkpoints.load_state(cfg)
     if not dry_run:
@@ -115,6 +132,7 @@ def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, resta
                      f"no tomo un issue nuevo hasta que se mergeen o cierren")
             return
 
+    lock.anotar_issue(int(issue["number"]))
     github.ensure_labels(cfg, dry_run)
     if not dry_run:
         if not retomando:

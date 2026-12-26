@@ -23,6 +23,7 @@ from guachiman_agent import (
     aider,
     checkpoints,
     config,
+    candado,
     etapas,
     git_ops,
     github,
@@ -33,6 +34,7 @@ from guachiman_agent import (
     verificacion,
 )
 from guachiman_agent.aider import *  # noqa: F401,F403
+from guachiman_agent.candado import *  # noqa: F401,F403
 from guachiman_agent.checkpoints import *  # noqa: F401,F403
 from guachiman_agent.config import *  # noqa: F401,F403
 from guachiman_agent.etapas import *  # noqa: F401,F403
@@ -71,7 +73,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once or args.issue is not None or args.dry_run or args.restart:
         try:
-            pipeline.run_cycle(cfg, dry_run=args.dry_run, only=args.issue, restart=args.restart, decisions=args.decision)
+            # Corrida manual: si otra corrida tiene el candado, espera. `--once` sin --issue es
+            # un ciclo de polling, asi que saltea igual que el loop.
+            pipeline.run_cycle(cfg, dry_run=args.dry_run, only=args.issue, restart=args.restart,
+                               decisions=args.decision, polling=args.issue is None)
             return 0
         except checkpoints.Interrupted as e:
             config.log(cfg, f"corte: {e}")
@@ -92,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     while True:
         if config.in_active_hours(cfg):
             try:
-                pipeline.run_cycle(cfg)
+                pipeline.run_cycle(cfg, polling=True)
             except checkpoints.Interrupted as e:
                 config.log(cfg, f"corte pedido ({e}); salgo del loop")
                 return 0

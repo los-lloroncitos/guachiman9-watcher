@@ -657,7 +657,7 @@ class TestArreglosReales(Base):
             self.assertEqual(f.read(), "// real\n")
 
     def test_fix_prompt_incluye_contexto_y_pasa_files_a_aider(self):
-        target = os.path.join(self.cfg.repo_dir, "cmd", "client", "screens", "radio_banner.go")
+        target = os.path.join(agent.carpeta_del_issue(self.cfg, 203), "cmd", "client", "screens", "radio_banner.go")
         os.makedirs(os.path.dirname(target), exist_ok=True)
         with open(target, "w", encoding="utf-8") as f:
             f.write("package screens\n")
@@ -1467,10 +1467,11 @@ class TestFeedbackTitoRonda3(Base):
         self.assertIn("pkg/m.go", problemas[0])
 
     def test_publicar_con_gofmt_sucio_abre_borrador(self):
+        WD = agent.carpeta_del_issue(self.cfg, 203)  # carpeta propia del issue
         self.world.issues = [issue(203, ["agente"])]
         self.world.porcelain_override = " M pkg/x.go\n"
-        os.makedirs(os.path.join(self.cfg.repo_dir, "pkg"), exist_ok=True)
-        with open(os.path.join(self.cfg.repo_dir, "pkg/x.go"), "w", encoding="utf-8") as f:
+        os.makedirs(os.path.join(WD, "pkg"), exist_ok=True)
+        with open(os.path.join(WD, "pkg/x.go"), "w", encoding="utf-8") as f:
             f.write("package pkg\n")
         orig = self.world.__call__
 
@@ -1519,6 +1520,162 @@ class TestFeedbackTitoRonda3(Base):
             self.assertEqual(avisos, [])
             with open(os.path.join(repo, "README.md"), "rb") as f:
                 self.assertEqual(f.read(), b"# Juego\r\n\r\n## Aviso\n\ntexto\n\r\n## Nuevo\r\n\r\nfin\r\n")
+        finally:
+            self.runp.start()
+
+
+class TestCandadoYCarpetaPorIssue(Base):
+    """Candado global de corridas y carpeta de trabajo propia por issue (bug del 26/12: #176 se mezclo en #287)."""
+
+    def _logs(self):
+        d = self.cfg.logs_dir
+        out = ""
+        if os.path.isdir(d):
+            for n in os.listdir(d):
+                with open(os.path.join(d, n), encoding="utf-8") as f:
+                    out += f.read()
+        return out
+
+    def _otro_proceso_toma_candado(self, contenido=None):
+        """Simula OTRA corrida: un proceso hijo abre el archivo y toma el flock.
+
+        Tiene que ser otro proceso porque flock es por proceso: el mismo proceso podria
+        volver a tomarlo."""
+        import fcntl  # noqa: F401  (lo usa el hijo)
+        ruta = agent.ruta_candado(self.cfg)
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
+        codigo = (
+            "import fcntl, os, sys, time\n"
+            f"fd = os.open({ruta!r}, os.O_RDWR | os.O_CREAT)\n"
+            "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+            f"datos = {json.dumps(contenido or {})!r}.encode()\n"
+            "os.ftruncate(fd, 0); os.write(fd, datos)\n"
+            "print('listo', flush=True)\n"
+            "sys.stdin.readline()\n"  # mantiene el candado hasta que le mandamos una linea
+        )
+        proc = subprocess.Popen([sys.executable, "-c", codigo], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, text=True)
+        self.assertEqual(proc.stdout.readline().strip(), "listo")
+        self.addCleanup(lambda: proc.poll() is None and proc.kill())
+        return proc
+
+    def _soltar(self, proc):
+        proc.stdin.write("\n")
+        proc.stdin.flush()
+        proc.wait(timeout=10)
+
+    def test_candado_exclusivo_entre_procesos(self):
+        proc = self._otro_proceso_toma_candado({"pid": 1, "hostname": "otro", "modo": "polling"})
+        lock = agent.CandadoCorrida(self.cfg)
+        self.assertFalse(lock.intentar())  # otro proceso lo tiene
+        self._soltar(proc)
+        self.assertTrue(lock.intentar())   # al terminar el otro, queda libre
+        lock.soltar()
+
+    def test_candado_se_libera_si_el_dueno_muere(self):
+        # Caso viejo por PID muerto: si el proceso muere, el kernel suelta el flock solo.
+        proc = self._otro_proceso_toma_candado({"pid": 999999, "hostname": "x"})
+        proc.kill()
+        proc.wait(timeout=10)
+        lock = agent.CandadoCorrida(self.cfg)
+        self.assertTrue(lock.intentar())
+        lock.soltar()
+
+    def test_candado_viejo_por_pid_muerto_o_por_edad(self):
+        import socket
+        muerto = {"pid": 999999, "hostname": socket.gethostname(), "desde_epoch": __import__("time").time()}
+        _, viejo = agent.candado.describir_dueno(self.cfg, muerto)
+        self.assertTrue(viejo)
+        antiguo = {"pid": os.getpid(), "hostname": socket.gethostname(),
+                   "desde_epoch": __import__("time").time() - (self.cfg.issue_timeout_min + agent.candado.MARGEN_CANDADO_MIN + 5) * 60}
+        texto, viejo = agent.candado.describir_dueno(self.cfg, antiguo)
+        self.assertTrue(viejo)
+        self.assertIn("desde hace", texto)
+        reciente = {"pid": os.getpid(), "hostname": socket.gethostname(), "desde_epoch": __import__("time").time()}
+        self.assertFalse(agent.candado.describir_dueno(self.cfg, reciente)[1])
+
+    def test_archivo_de_candado_viejo_sin_dueno_vivo_se_toma_y_avisa(self):
+        # Quedo el archivo con datos de una corrida vieja, pero nadie tiene el flock.
+        ruta = agent.ruta_candado(self.cfg)
+        os.makedirs(os.path.dirname(ruta), exist_ok=True)
+        with open(ruta, "w", encoding="utf-8") as f:
+            json.dump({"pid": 999999, "hostname": "contenedor-viejo", "desde_epoch": 0, "issue": 176}, f)
+        lock = agent.CandadoCorrida(self.cfg)
+        self.assertTrue(lock.intentar())
+        self.assertIn("estaba viejo", self._logs())
+        with open(ruta, encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["pid"], os.getpid())
+        lock.soltar()
+
+    def test_polling_saltea_el_ciclo_si_hay_otra_corrida(self):
+        proc = self._otro_proceso_toma_candado({"pid": 7, "hostname": "otro", "issue": 176, "modo": "polling"})
+        self.world.issues = [issue(185, ["agente"])]
+        agent.run_cycle(self.cfg, polling=True)
+        self.assertEqual([c for c in self.world.calls if c[0] in ("gh", "aider")], [])
+        self.assertIn("salteo este ciclo", self._logs())
+        self.assertIn("issue #176", self._logs())
+        self._soltar(proc)
+
+    def test_corrida_manual_espera_y_sigue_cuando_se_libera(self):
+        import threading
+        proc = self._otro_proceso_toma_candado({"pid": 7, "hostname": "otro", "issue": 176})
+        self.world.issues = [issue(195, ["agente"])]
+        t = threading.Timer(1.0, self._soltar, args=(proc,))
+        t.start()
+        agent.run_cycle(self.cfg, only=195)
+        t.join()
+        logs = self._logs()
+        self.assertIn("espero a que termine", logs)
+        self.assertIn("se libero", logs)
+        self.assertTrue([c for c in self.world.calls if c[0] == "aider"])
+
+    def test_candado_se_suelta_aunque_el_ciclo_falle(self):
+        with mock.patch.object(agent.pipeline, "_run_cycle_con_candado", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                agent.run_cycle(self.cfg)
+        lock = agent.CandadoCorrida(self.cfg)
+        self.assertTrue(lock.intentar())
+        lock.soltar()
+
+    def test_cada_issue_usa_su_propia_carpeta(self):
+        self.world.issues = [issue(176, ["agente"])]
+        cwds = []
+        orig = self.world.__call__
+
+        def grabar(cmd, cwd=None, timeout=600, extra_env=None):
+            if cmd[0] in ("git", "aider", "go"):
+                cwds.append(cwd)
+            return orig(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        with mock.patch.object(agent.config, "run", side_effect=grabar):
+            agent.run_cycle(self.cfg)
+        esperada = agent.carpeta_del_issue(self.cfg, 176)
+        self.assertTrue(cwds)
+        # Todo git/aider/go del issue corre dentro de SU carpeta, nunca en la compartida.
+        self.assertEqual({c for c in cwds if c}, {esperada})
+        self.assertEqual(agent.carpeta_del_issue(self.cfg, 176), os.path.join(self.cfg.agent_dir, "work", "issue-176"))
+        self.assertNotEqual(agent.carpeta_del_issue(self.cfg, 176), agent.carpeta_del_issue(self.cfg, 195))
+        self.assertTrue(os.path.isdir(os.path.join(agent.carpeta_del_issue(self.cfg, 176), ".git")))
+        self.assertFalse(os.path.exists(self.cfg.shared_repo_dir))  # ya no se trabaja en el clon compartido
+        self.assertEqual(self.cfg.repo_dir, agent.carpeta_del_issue(self.cfg, 176))
+
+    def test_siembra_desde_el_clon_compartido_sin_bajar_de_github(self):
+        self.runp.stop()
+        try:
+            viejo = self.cfg.shared_repo_dir
+            os.makedirs(viejo, exist_ok=True)
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=viejo, check=True)
+            subprocess.run(["git", "-C", viejo, "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+            agent.usar_carpeta_del_issue(self.cfg, 195)
+            agent.ensure_clone(self.cfg)
+            destino = agent.carpeta_del_issue(self.cfg, 195)
+            self.assertTrue(os.path.isdir(os.path.join(destino, ".git")))
+            a = subprocess.run(["git", "-C", viejo, "rev-parse", "HEAD"], text=True, capture_output=True).stdout
+            b = subprocess.run(["git", "-C", destino, "rev-parse", "HEAD"], text=True, capture_output=True).stdout
+            self.assertEqual(a, b)
+            # El clon del issue es independiente: su .git es una carpeta propia.
+            self.assertFalse(os.path.islink(os.path.join(destino, ".git")))
         finally:
             self.runp.start()
 

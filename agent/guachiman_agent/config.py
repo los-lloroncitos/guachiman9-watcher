@@ -81,6 +81,7 @@ class Config:
         self.active_hours = env("ACTIVE_HOURS", "09-24")
         self.tz_name = env("TZ_NAME", "America/Argentina/Buenos_Aires")
         self.data_dir = env("DATA_DIR", "/data")
+        self._repo_dir: str | None = None  # lo fija candado.usar_carpeta_del_issue
         # LLM: proxy de 4Geeks (compatible con OpenAI).
         self.api_base = env("OPENAI_API_BASE", "https://llm.4geeks.ai").rstrip("/")
         self.api_key = env("OPENAI_API_KEY")
@@ -122,8 +123,23 @@ class Config:
         return os.path.join(self.data_dir, "agent")
 
     @property
-    def repo_dir(self) -> str:
+    def shared_repo_dir(self) -> str:
+        """Clon compartido de las versiones anteriores. Ya no se trabaja ahi: solo sirve
+        como semilla para crear rapido el clon propio de cada issue."""
         return os.path.join(self.agent_dir, "repo")
+
+    @property
+    def repo_dir(self) -> str:
+        """Carpeta de trabajo de la corrida actual.
+
+        Antes era siempre data/agent/repo, compartida por todas las corridas. Ahora cada
+        issue usa data/agent/work/issue-<n> (ver candado.usar_carpeta_del_issue). Mientras
+        no se eligio issue, apunta al clon compartido."""
+        return self._repo_dir or self.shared_repo_dir
+
+    @repo_dir.setter
+    def repo_dir(self, value: str) -> None:
+        self._repo_dir = value
 
     @property
     def state_path(self) -> str:
