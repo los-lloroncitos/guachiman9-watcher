@@ -325,22 +325,24 @@ reusando la rama `agente/<n>-<slug>` (local o la de GitHub) en vez de empezar de
 
 ```mermaid
 flowchart TD
-    A["buscar_issue: primero issues retomables<br/>(checkpoint sin terminar o failed sin PR),<br/>después nuevos con label agente"] --> B{"¿hay checkpoint<br/>retomable?"}
+    A["buscar_issue: primero retomables,<br/>después nuevos con label agente<br/>(si hay < MAX_OPEN_PRS abiertos)"] --> B{"¿hay checkpoint<br/>retomable?"}
     B -->|sí| R["retomar: checkout de la rama existente<br/>conserva cambios; si está limpia, actualiza con origin/main"]
     B -->|no| C["claimed: label agente:en-curso"]
     C --> D["cloned + branch_ready:<br/>rama agente/n-slug desde main"]
     R --> E
     D --> E{"¿aider_done?"}
-    E -->|no| F["implementar: Aider (--edit-format diff)<br/>+ saneamiento de rutas y espacios finales"]
+    E -->|no| F["implementar: Aider (--edit-format diff)<br/>+ saneamiento (rutas, espacios, CRLF/LF, diff -w)"]
     E -->|sí| G
-    F -->|sin cambios| X["sin PR: comentario en el issue<br/>+ label agente:fallo"]
-    F -->|hay cambios| G["committed: commit WIP (--no-verify, sin .aider*)<br/>+ pushed: push inmediato del WIP"]
-    G --> H{"tests_run: go vet, go test,<br/>go build y smoke test"}
-    H -->|falla, hasta 2 arreglos| I["Aider corrige con --file<br/>(archivos del error y de la rama)"]
+    F -->|sin cambios| X["sin PR: label agente:fallo<br/>(sin comentarios si AGENT_COMMENTS=false)"]
+    F -->|hay cambios| G["committed: postprocesar + commit WIP (--no-verify)<br/>+ pushed: push inmediato del WIP"]
+    G --> H{"tests_run: go vet, go test<br/>(1 reintento si es flaky), go build y smoke"}
+    H -->|falla, hasta 2 arreglos| I["Aider corrige con --file<br/>y bloques --- FAIL: TestX concretos"]
     I -->|0 cambios| K
     I -->|hay cambios| H
-    H -->|pasa| J["pr_opened: PR listo para revisión<br/>label agente:pr-abierto"]
-    H -->|sigue fallando| K["pr_opened: PR en BORRADOR indicando qué check falló,<br/>final del log y nombres de logs<br/>labels agente:fallo + agente:pr-abierto"]
+    H -->|pasa| P{"chequeo previo a publicar:<br/>alcance Go, formato, capturas,<br/>decisiones de Samuel"}
+    P -->|todo OK| J["pr_opened: PR con plantilla del equipo<br/>listo para revisión + label agente:pr-abierto"]
+    P -->|alguna alerta| K
+    H -->|sigue fallando| K["pr_opened: PR en BORRADOR (plantilla del equipo)<br/>con motivos, log y logs de la Mac<br/>labels agente:pr-abierto (+ agente:fallo si hubo fallo técnico)"]
     T["corte: SIGTERM, timeout<br/>o error inesperado"] -.-> S["guardar checkpoint, commit y push del WIP,<br/>PR borrador si hay cambios"]
     S --> K
     J --> L{"ci_checked: vigilar_ci"}
@@ -363,21 +365,34 @@ El archivo guarda además la rama, la cantidad de intentos y el estado (`in_prog
 3. Toma **un solo issue por vez** y lo marca `agente:en-curso`.
 4. Clona o actualiza el repo en `data/agent/repo`, crea `agente/<n>-<slug>` desde el último `main`
    y le pasa a Aider el título, la descripción y los comentarios del issue, más las convenciones.
-5. Después de cada corrida de Aider, sanea rutas nuevas sospechosas (por si el modelo mezcló prosa
-   con un nombre de archivo) y limpia espacios finales en archivos de texto sin bloquear nunca el flujo.
+5. Antes de **cada** commit (WIP, arreglos, rescates y publicación) sanea tanto lo pendiente como lo ya
+   commiteado en la rama (`origin/main...HEAD`): elimina o reubica rutas sospechosas, limpia espacios
+   finales, restaura el fin de línea original (CRLF o LF) contra `origin/main` y revisa `git diff -w`
+   contra el diff normal para revertir archivos con puro ruido de espacios o avisar si hubo reformateo excesivo.
    Apenas hay cambios, hace un commit WIP (`--no-verify`, excluyendo `.aider*` vía `.git/info/exclude`)
    y lo **pushea**. Así, aunque se corte después, el trabajo ya está en GitHub.
 6. Verifica dentro del contenedor lo mismo que el CI: `go vet ./...`, `go test ./...`,
    `go build ./cmd/client` y, si hay xvfb, el smoke test (`scripts/ci-smoke.sh`).
-   Si algo falla, le pasa a Aider la salida completa, el resumen del issue y `--file` con los archivos
-   del error y los tocados en la rama (hasta 2 veces; si un intento no cambia nada, corta y pasa a PR borrador).
-7. **Toda corrida real con cambios termina en un PR:**
-   - Todo bien: PR normal (listo para revisión) y label `agente:pr-abierto`.
-   - Tests/build/smoke en rojo después de los arreglos, timeout, corte o error: PR **en borrador**
-     cuyo cuerpo explica qué falló (final de la salida y nombres de los logs), con labels
-     `agente:fallo` y `agente:pr-abierto`, y un comentario en el issue con el link.
-   - Si ya hay un PR abierto para la rama, lo actualiza en vez de duplicarlo.
-   - Solo si Aider **no cambió ningún archivo** no hay PR: comenta el motivo en el issue y pone `agente:fallo`.
+   Si `go test ./...` falla, lo reintenta una vez para descartar tests inestables (*flaky*): si pasa en
+   el reintento, sigue adelante y lo anota en el cuerpo del PR. Si confirma fallo, le pasa a Aider los
+   bloques `--- FAIL: TestX` concretos, los paquetes fallidos, el resumen del issue y `--file` con los
+   archivos del error y de la rama (hasta 2 veces; si un intento no cambia nada, corta y pasa a PR borrador).
+7. **Chequeos de calidad y reglas del equipo antes de publicar (plantilla oficial del repo):**
+   - **Alcance Go:** si el branch agrega una función o método Go exportado sin llamadas fuera de `*_test.go`,
+     el PR queda en borrador indicando qué símbolos quedaron sin cablear.
+   - **Cambios visuales:** si toca `cmd/client/screens/`, shaders, render o assets visuales, queda en borrador
+     con la instrucción para subir capturas vía `scripts/pr-shots.sh`.
+   - **Decisiones reservadas a Samuel:** si el issue dice «lo decide Samuel» / «a definir», se le pide a Aider
+     dejar `// TODO(Samuel)` y el PR queda en borrador listando esas decisiones.
+   - **Plantilla y título:** el cuerpo usa las secciones de `.github/pull_request_template.md` y el título
+     no duplica prefijos convencionales (`feat(ui):`, `enhancement(audio):`, etc.).
+   - **Sin comentarios en GitHub por defecto (`AGENT_COMMENTS=false`):** el estado se refleja solo en labels
+     y en el cuerpo del PR.
+   - **Tope de PRs abiertos (`MAX_OPEN_PRS=5`):** antes de tomar un issue nuevo, si ya hay 5 o más PRs abiertos
+     en el repo, saltea el ciclo.
+   - **Toda corrida real con cambios termina en un PR** (listo si todo pasó, borrador si hubo fallo o alertas).
+     Si ya hay un PR abierto para la rama, lo actualiza sin duplicar. Solo si Aider no cambió ningún archivo
+     queda sin PR y pone `agente:fallo`.
 8. Si llega SIGTERM (`docker stop`, `docker compose stop`) o Ctrl+C, guarda el checkpoint e intenta
    subir el WIP y abrir el PR borrador antes de salir.
 9. Vigila el CI del PR con la API de Actions. Si queda en rojo, Aider intenta arreglarlo hasta 2 veces.
@@ -423,9 +438,10 @@ AGENT_MODEL=openai/<modelo>
 # OPENAI_API_BASE=https://llm.4geeks.ai
 ```
 
-Opcionales: `MAX_ISSUES_PER_DAY` (3), `ISSUE_TIMEOUT_MINUTES` (45), `AIDER_TIMEOUT_MINUTES` (15),
-`MAX_FIX_ITERATIONS` (2), `MAX_CI_ATTEMPTS` (2), `AGENT_SMOKE` (true: corre el smoke test local),
-`AGENT_EDIT_FORMAT` (`diff` por defecto: usa bloques SEARCH/REPLACE en vez de `whole`).
+Opcionales: `MAX_ISSUES_PER_DAY` (3), `MAX_OPEN_PRS` (5: tope de PRs abiertos en el repo antes de tomar un issue nuevo),
+`AGENT_COMMENTS` (`false` por defecto: respeta la regla de no comentar en GitHub; poner `true` si se quieren comentarios),
+`ISSUE_TIMEOUT_MINUTES` (45), `AIDER_TIMEOUT_MINUTES` (15), `MAX_FIX_ITERATIONS` (2), `MAX_CI_ATTEMPTS` (2),
+`AGENT_SMOKE` (true: corre el smoke test local), `AGENT_EDIT_FORMAT` (`diff` por defecto: usa bloques SEARCH/REPLACE en vez de `whole`).
 `POLL_MINUTES`, `ACTIVE_HOURS`, `TZ_NAME` y `REPO` se comparten con el watcher.
 
 **Token (`GH_TOKEN`)** fine-grained, solo para `los-lloroncitos/guachiman9`, con:

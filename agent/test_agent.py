@@ -259,7 +259,8 @@ class TestCiclo(Base):
 
     def test_tests_fallan_y_aider_corrige(self):
         self.world.issues = [issue(10, ["agente"])]
-        self.world.test_results = [1, 0]
+        # Dos fallos seguidos descartan test flaky y disparan el intento de arreglo de Aider.
+        self.world.test_results = [1, 1, 0]
         agent.run_cycle(self.cfg)
         aider = [c for c in self.world.calls if c[0] == "aider"]
         self.assertEqual(len(aider), 2)  # implementacion + 1 fix
@@ -278,9 +279,8 @@ class TestCiclo(Base):
         body = creates[0][creates[0].index("--body") + 1]
         self.assertIn("Trabajo incompleto", body)
         self.assertIn("FAIL: TestX", body)
-        comments = self.world.gh_calls("issue", "comment")
-        self.assertEqual(len(comments), 1)
-        self.assertIn("borrador", comments[0][-1])
+        # Por regla del equipo (AGENT_COMMENTS=false por defecto), no comenta en GitHub.
+        self.assertEqual(self.world.gh_calls("issue", "comment"), [])
         edits = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
         self.assertTrue(any("--add-label agente:fallo" in e for e in edits))
         self.assertTrue(any("--add-label agente:pr-abierto" in e for e in edits))
@@ -291,7 +291,9 @@ class TestCiclo(Base):
         self.world.aider_changes = False
         agent.run_cycle(self.cfg)
         self.assertEqual(self.world.gh_calls("pr", "create"), [])
-        self.assertIn("no modifico", self.world.gh_calls("issue", "comment")[0][-1])
+        self.assertEqual(self.world.gh_calls("issue", "comment"), [])
+        edits = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
+        self.assertTrue(any("--add-label agente:fallo" in e for e in edits))
 
     def test_limite_diario(self):
         self.world.issues = [issue(10, ["agente"])]
@@ -764,6 +766,218 @@ class TestArreglosReales(Base):
         final_cp = agent.load_checkpoint(self.cfg, 195)
         self.assertEqual(final_cp["status"], "done")
         self.assertIn("pr_opened", final_cp["stages"])
+
+
+
+
+class TestRevisionTito(Base):
+    """Tests para los 8 ajustes surgidos de la revision de Tito sobre #252 y #284."""
+
+    def _init_git_repo_with_origin(self):
+        """Crea un repo git real con origin/main para probar diffs, CRLF y saneamiento."""
+        origin = os.path.join(self.tmp.name, "origin.git")
+        repo = self.cfg.repo_dir
+        os.makedirs(repo, exist_ok=True)
+        subprocess.run(["git", "init", "--bare", origin], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "init", "-b", "main", repo], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", repo, "config", "user.name", "test"], check=True)
+        subprocess.run(["git", "-C", repo, "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", origin], check=True)
+        return origin, repo
+
+    def test_pr_title_no_duplica_prefijo_enhancement(self):
+        it = issue(195, ["audio", "enhancement"], title="enhancement(audio): feature flags para la música")
+        self.assertEqual(agent.pr_title(it), "enhancement(audio): feature flags para la música (#195)")
+        it2 = issue(203, ["ui"], title="feat(ui): cartel de radio")
+        self.assertEqual(agent.pr_title(it2), "feat(ui): cartel de radio (#203)")
+
+    def test_max_open_prs_frena_issue_nuevo(self):
+        self.world.issues = [issue(10, ["agente"])]
+        self.world.open_prs = [{"number": i, "headRefName": f"otra/{i}"} for i in range(1, 6)]
+        agent.run_cycle(self.cfg)
+        self.assertEqual([c for c in self.world.calls if c[0] == "aider"], [])
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+
+    def test_max_open_prs_permite_si_hay_menos_del_tope(self):
+        self.world.issues = [issue(10, ["agente"])]
+        self.world.open_prs = [{"number": i, "headRefName": f"otra/{i}"} for i in range(1, 5)]
+        agent.run_cycle(self.cfg)
+        self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)
+
+    def test_agent_comments_false_no_comenta_y_true_si_comenta(self):
+        # Con AGENT_COMMENTS=false (default), vigilar_ci tampoco comenta en el PR.
+        state = {"watching": [{"issue": 1, "pr": 300, "branch": "agente/1-x", "sha": "a", "ci_attempts": 2}]}
+        self.world.ci_runs = [{"id": 1, "workflow_id": 1, "name": "ci", "status": "completed",
+                               "conclusion": "failure", "created_at": "2026", "run_attempt": 1}]
+        agent.vigilar_ci(self.cfg, state, dry_run=False)
+        self.assertEqual(self.world.gh_calls("pr", "comment"), [])
+
+        # Con AGENT_COMMENTS=true, las rutas de comentario siguen funcionando.
+        self.cfg.comments_enabled = True
+        agent.comment_issue(self.cfg, 10, "hola", dry_run=False)
+        agent.comment_pr(self.cfg, 300, "hola pr", dry_run=False)
+        self.assertEqual(len(self.world.gh_calls("issue", "comment")), 1)
+        self.assertEqual(len(self.world.gh_calls("pr", "comment")), 1)
+
+    def test_flaky_test_reintenta_una_vez_y_no_manda_a_borrador(self):
+        self.world.issues = [issue(195, ["agente"])]
+        self.world.test_results = [1, 0]  # falla la 1ra, pasa en el reintento
+        agent.run_cycle(self.cfg)
+        aider = [c for c in self.world.calls if c[0] == "aider"]
+        self.assertEqual(len(aider), 1)  # no llamo a Aider para arreglar
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertNotIn("--draft", creates[0])
+        body = creates[0][creates[0].index("--body") + 1]
+        self.assertIn("flaky", body.lower())
+        self.assertIn("TestX", body)
+
+    def test_build_fix_prompt_incluye_bloques_fail_concretos(self):
+        out = (
+            "$ go test ./...\n"
+            "ok  \tgithub.com/SamuelCarmona83/guachiman9/pkg/a\t0.1s\n"
+            "--- FAIL: TestInvertNotifyMultipleTriggers (0.01s)\n"
+            "    gameplay_test.go:42: got alpha 0, want 1\n"
+            "FAIL\tgithub.com/SamuelCarmona83/guachiman9/cmd/client/screens\t0.2s\n"
+        )
+        msg = agent.build_fix_prompt(self.cfg, issue(203, ["ui"]), "go test ./...", out, ["cmd/client/screens/gameplay.go"])
+        self.assertIn("Concrete test failures", msg)
+        self.assertIn("TestInvertNotifyMultipleTriggers", msg)
+        self.assertIn("gameplay_test.go:42", msg)
+        self.assertIn("cmd/client/screens", msg)
+
+    def test_chequear_alcance_go_detecta_funcion_sin_uso_fuera_de_tests(self):
+        self.runp.stop()
+        try:
+            _, repo = self._init_git_repo_with_origin()
+            os.makedirs(os.path.join(repo, "pkg/audio"), exist_ok=True)
+            with open(os.path.join(repo, "pkg/audio/music.go"), "w", encoding="utf-8") as f:
+                f.write("package audio\n\nfunc Existing() bool { return true }\n")
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "init"], check=True)
+            subprocess.run(["git", "-C", repo, "push", "-q", "origin", "main"], check=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-qb", "agente/195-music"], check=True)
+
+            # Agregamos dos funciones nuevas: MusicEnabled (sin uso en produccion) y UsedHelper (llamada).
+            with open(os.path.join(repo, "pkg/audio/music.go"), "w", encoding="utf-8") as f:
+                f.write(
+                    "package audio\n\n"
+                    "func Existing() bool { return UsedHelper() }\n"
+                    "func UsedHelper() bool { return true }\n"
+                    "func MusicEnabled() bool { return true }\n"
+                )
+            with open(os.path.join(repo, "pkg/audio/music_test.go"), "w", encoding="utf-8") as f:
+                f.write("package audio\nimport \"testing\"\nfunc TestM(t *testing.T) { _ = MusicEnabled() }\n")
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "wip"], check=True)
+
+            unused = agent.chequear_alcance_go(self.cfg)
+            names = [u["name"] for u in unused]
+            self.assertEqual(names, ["MusicEnabled"])
+        finally:
+            self.runp.start()
+
+    def test_restaurar_fines_de_linea_y_sanear_ya_commiteado(self):
+        self.runp.stop()
+        try:
+            _, repo = self._init_git_repo_with_origin()
+            # README en origin/main con CRLF.
+            with open(os.path.join(repo, "README.md"), "wb") as f:
+                f.write(b"linea 1\r\nlinea 2\r\nlinea 3\r\n")
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "init"], check=True)
+            subprocess.run(["git", "-C", repo, "push", "-q", "origin", "main"], check=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-qb", "agente/195-readme"], check=True)
+
+            # Aider convierte README a LF y deja espacios finales + archivo basura YA commiteados.
+            with open(os.path.join(repo, "README.md"), "wb") as f:
+                f.write(b"linea 1   \nlinea 2\nlinea 3\nlinea 4\n")
+            bogus = os.path.join(repo, "Let's produce.cmd/client/ok.go")
+            os.makedirs(os.path.dirname(bogus), exist_ok=True)
+            with open(bogus, "w", encoding="utf-8") as f:
+                f.write("package client\n")
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "wip sucio"], check=True)
+
+            # commit_cambios corre postprocesar sobre archivos ya commiteados en la rama.
+            committed = agent.commit_cambios(self.cfg, "agente/195-readme", "limpieza")
+            self.assertTrue(committed)
+            with open(os.path.join(repo, "README.md"), "rb") as f:
+                raw = f.read()
+            self.assertEqual(raw, b"linea 1\r\nlinea 2\r\nlinea 3\r\nlinea 4\r\n")
+            self.assertFalse(os.path.exists(bogus))
+            self.assertTrue(os.path.isfile(os.path.join(repo, "cmd/client/ok.go")))
+        finally:
+            self.runp.start()
+
+    def test_revierte_archivo_solo_ruido_espacios(self):
+        self.runp.stop()
+        try:
+            _, repo = self._init_git_repo_with_origin()
+            with open(os.path.join(repo, "doc.txt"), "w", encoding="utf-8") as f:
+                f.write("uno\n  dos\ntres\n")
+            subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", repo, "commit", "-qm", "init"], check=True)
+            subprocess.run(["git", "-C", repo, "push", "-q", "origin", "main"], check=True)
+            subprocess.run(["git", "-C", repo, "checkout", "-qb", "agente/195-ws"], check=True)
+
+            # Solo cambia indentacion (0 lineas reales con git diff -w).
+            with open(os.path.join(repo, "doc.txt"), "w", encoding="utf-8") as f:
+                f.write("uno\n    dos\ntres\n")
+            warnings = agent.detectar_y_limpiar_ruido_formato(self.cfg, paths=["doc.txt"])
+            self.assertEqual(warnings, [])
+            with open(os.path.join(repo, "doc.txt"), "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "uno\n  dos\ntres\n")
+        finally:
+            self.runp.start()
+
+    def test_pr_body_plantilla_equipo_visual_y_decisiones_samuel(self):
+        it = {
+            "number": 195,
+            "title": "enhancement(audio): feature flags",
+            "body": "- [ ] Samuel definió el default de `audio.music` (`true` o `false`).\n## Fuera de alcance\n- Nada mas",
+            "labels": [{"name": "audio"}],
+        }
+        prompt = agent.build_prompt(self.cfg, it)
+        self.assertIn("Do NOT reformat", prompt)
+        self.assertIn("Fuera de alcance", prompt)
+        self.assertIn("Open decisions reserved for Samuel", prompt)
+
+        decisions = agent.detectar_decisiones_abiertas(it)
+        self.assertEqual(len(decisions), 1)
+
+        visual = agent.es_cambio_visual(["cmd/client/screens/hud.go", "pkg/audio/flags.go", "cmd/client/screens/hud_test.go"])
+        self.assertEqual(visual, ["cmd/client/screens/hud.go"])
+
+        body = agent.pr_body(
+            self.cfg, it, "Agregue flags de musica.", "agente/195-flags",
+            draft_reasons=["cambio visual: faltan capturas"],
+            visual_files=visual, open_decisions=decisions,
+            unused_exports=[{"name": "MusicEnabled", "file": "pkg/audio/flags.go"}],
+            flaky_tests=["TestHeadlessDemoFinishes"],
+            touched_files=["cmd/client/screens/hud.go", "pkg/audio/flags.go"],
+        )
+        for sec in ("## Qué cambia para el jugador", "## Por qué", "## Cómo probarlo (2 minutos)",
+                    "## Capturas / clip", "## Assets", "## Riesgo", "## Detalle técnico", "Closes #195"):
+            self.assertIn(sec, body)
+        self.assertIn("scripts/pr-shots.sh", body)
+        self.assertIn("MusicEnabled", body)
+        self.assertIn("TestHeadlessDemoFinishes", body)
+        self.assertIn("Decisiones abiertas reservadas a Samuel", body)
+
+
+    def test_etapa_publicar_manda_a_borrador_por_alcance_visual_o_decision(self):
+        self.world.issues = [issue(195, ["agente"], title="enhancement(audio): flags musica")]
+        with mock.patch.object(agent, "chequear_alcance_go", return_value=[{"name": "MusicEnabled", "file": "pkg/audio/m.go"}]), \
+             mock.patch.object(agent, "es_cambio_visual", return_value=["cmd/client/screens/hud.go"]):
+            agent.run_cycle(self.cfg)
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--draft", creates[0])
+        body = creates[0][creates[0].index("--body") + 1]
+        self.assertIn("MusicEnabled", body)
+        self.assertIn("scripts/pr-shots.sh", body)
+        self.assertEqual(self.world.gh_calls("issue", "comment"), [])
 
 
 if __name__ == "__main__":

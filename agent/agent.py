@@ -53,7 +53,8 @@ FAIL_CONCLUSIONS = {"failure", "timed_out", "cancelled", "action_required", "sta
 OK_CONCLUSIONS = {"success", "neutral", "skipped"}
 
 CONV_RE = re.compile(
-    r"^(feat|fix|docs|chore|refactor|test|perf|assets|style|ci|build|audio|look)(\([^)]+\))?!?:\s*",
+    r"^(feat|fix|docs|chore|refactor|test|perf|assets|style|ci|build|audio|look"
+    r"|enhancement|feature|bug|bugfix|hotfix|ui|gameplay|fx|anim|tech-debt)(\([^)]+\))?!?:\s*",
     re.I,
 )
 
@@ -120,6 +121,11 @@ class Config:
         # Smoke test local (xvfb) antes de abrir el PR, igual que el workflow "Smoke test" del CI.
         self.smoke_enabled = env_bool("AGENT_SMOKE", True)
         self.base_branch = env("BASE_BRANCH", "main")
+        # Regla del equipo: no acumular mas de 5 PRs abiertos sin revisar/mergear.
+        self.max_open_prs = env_int("MAX_OPEN_PRS", 5)
+        # Regla del equipo: no dejar comentarios en GitHub por defecto; el estado se
+        # comunica con labels y con el cuerpo del PR. Si alguien los quiere, AGENT_COMMENTS=true.
+        self.comments_enabled = env_bool("AGENT_COMMENTS", False)
 
     @property
     def tz(self) -> ZoneInfo:
@@ -379,10 +385,24 @@ def set_labels(cfg: Config, number: int, add: list[str], remove: list[str], dry_
 
 def comment_issue(cfg: Config, number: int, body: str, dry_run: bool) -> None:
     body = redact(body)
+    if not cfg.comments_enabled:
+        log(cfg, f"[sin comentarios] AGENT_COMMENTS=false: no comento en el issue #{number} (el estado queda en labels/PR)")
+        return
     if dry_run:
         log(cfg, f"[dry-run] no comento en el issue #{number}. Comentario que hubiera dejado:\n{body}")
         return
     gh_ok(cfg, ["issue", "comment", str(number), "-R", cfg.repo, "--body", body], f"comentar en el issue #{number}")
+
+
+def comment_pr(cfg: Config, number: int, body: str, dry_run: bool) -> None:
+    body = redact(body)
+    if not cfg.comments_enabled:
+        log(cfg, f"[sin comentarios] AGENT_COMMENTS=false: no comento en el PR #{number} (el estado queda en el PR/labels)")
+        return
+    if dry_run:
+        log(cfg, f"[dry-run] no comento en el PR #{number}. Comentario que hubiera dejado:\n{body}")
+        return
+    gh_ok(cfg, ["pr", "comment", str(number), "-R", cfg.repo, "--body", body], f"comentar en el PR #{number}")
 
 
 
@@ -543,6 +563,17 @@ def open_agent_branches(cfg: Config) -> dict[int, list[str]]:
         if m:
             found.setdefault(int(m.group(1)), []).append(pr["headRefName"])
     return found
+
+
+def contar_prs_abiertos(cfg: Config) -> int:
+    """Cuenta los PRs abiertos en el repo para respetar el tope del equipo (MAX_OPEN_PRS, default 5).
+
+    En los-lloroncitos/guachiman9 el agente usa la cuenta de Samuel y la regla del equipo limita
+    los PRs abiertos simultaneos para no saturar las revisiones de Tito. Contamos todos los PRs
+    abiertos del repo (en la practica, los de la cuenta del autor) antes de tomar un issue nuevo."""
+    prs = gh_json(["pr", "list", "-R", cfg.repo, "--state", "open", "--limit", "200",
+                   "--json", "number,author,headRefName"]) or []
+    return len(prs)
 
 
 def es_retomable(cfg: Config, number: int, dry_run: bool = False) -> bool:
@@ -795,9 +826,38 @@ def read_conventions(repo_dir: str, limit: int = 5000) -> str:
     return "\n\n".join(parts)
 
 
+OPEN_DECISION_RE = re.compile(
+    r"(lo decide\s+samuel|samuel\s+(?:defini[oó]|decide|elija|elige|define|confirma)"
+    r"|a\s+definir(?:\s+por\s+samuel)?|pendiente\s+de\s+decisi[oó]n|decisi[oó]n\s+de\s+samuel)",
+    re.I,
+)
+
+
+def detectar_decisiones_abiertas(issue: dict) -> list[str]:
+    """Detecta en el issue decisiones que quedaron reservadas para Samuel (ej. defaults a definir).
+
+    Asi evitamos que el agente invente una decision de producto que le corresponde a Samuel:
+    se lo advertimos en el prompt para que deje un TODO y mantenemos el PR en borrador."""
+    found: list[str] = []
+    seen: set[str] = set()
+    text = f"{issue.get('title') or ''}\n{issue.get('body') or ''}"
+    for raw in text.splitlines():
+        ln = raw.strip().lstrip("-* ").strip()
+        ln = re.sub(r"^\[[ xX]\]\s*", "", ln)
+        if not ln or not OPEN_DECISION_RE.search(ln):
+            continue
+        if ln not in seen:
+            seen.add(ln)
+            found.append(ln[:220])
+        if len(found) >= 5:
+            break
+    return found
+
+
 def build_prompt(cfg: Config, issue: dict) -> str:
     n = issue["number"]
     comments = issue.get("comments") or []
+    open_decisions = detectar_decisiones_abiertas(issue)
     lines = [
         f"Resolve GitHub issue #{n} of the repository {cfg.repo} (a Go game using raylib-go).",
         "",
@@ -810,6 +870,14 @@ def build_prompt(cfg: Config, issue: dict) -> str:
         for c in comments[-15:]:
             author = (c.get("author") or {}).get("login", "?")
             lines.append(f"- {author}: {(c.get('body') or '').strip()[:2000]}")
+    if open_decisions:
+        lines += [
+            "",
+            "## Open decisions reserved for Samuel (DO NOT decide these yourself)",
+            "The issue explicitly reserves the following decision(s) for Samuel. Do NOT invent a final default or value; "
+            "leave a clear `// TODO(Samuel): ...` comment in code/docs and mention it in your summary:",
+            *[f"- {d}" for d in open_decisions],
+        ]
     conv = read_conventions(cfg.repo_dir)
     if conv:
         lines += ["", "## Repository conventions (follow them)", conv]
@@ -817,6 +885,11 @@ def build_prompt(cfg: Config, issue: dict) -> str:
         "",
         "## Rules",
         "- Make the smallest change that solves the issue; keep the existing code style and language.",
+        "- Do NOT reformat untouched lines or files, and preserve each file's original line endings (CRLF stays CRLF, LF stays LF).",
+        "- Only touch files and functions strictly needed for the issue; strictly respect any 'Fuera de alcance' / 'Out of scope' section.",
+        "- Do NOT loosen existing validations, error checks, or tests unless the issue explicitly asks for it.",
+        "- Every new exported Go function or method you add MUST be wired up and called from production code (not only from *_test.go).",
+        "- Never choose defaults or product values that the issue says Samuel decides ('lo decide Samuel', 'a definir', etc.); leave a TODO(Samuel) and report it.",
         "- Add or update Go tests when it makes sense.",
         "- The code must compile and `go test ./...` must pass (CGO is enabled, raylib build deps are installed).",
         "- Do not modify .github/workflows, go.mod/go.sum unless strictly necessary, and do not add binary files.",
@@ -943,16 +1016,51 @@ def _limpiar_dirs_vacios(path: str, stop_at: str) -> None:
         cur = os.path.dirname(cur)
 
 
+def archivos_en_rama_raw(cfg: Config) -> list[str]:
+    """Union de archivos sin commitear y archivos ya commiteados en la rama (origin/main...HEAD).
+
+    A diferencia de `archivos_modificados_en_rama`, no descarta rutas sospechosas porque
+    justamente la usamos para sanear tanto lo pendiente como lo que ya entro en commits WIP."""
+    candidates = list(changed_files(cfg))
+    diff_proc = git(cfg, "diff", "--name-only", f"origin/{cfg.base_branch}...HEAD", check=False)
+    for ln in diff_proc.stdout.splitlines():
+        rel = ln.strip()
+        if rel:
+            candidates.append(rel)
+    out: list[str] = []
+    seen: set[str] = set()
+    for rel in candidates:
+        if not rel or rel in seen or os.path.basename(rel).startswith(".aider"):
+            continue
+        seen.add(rel)
+        out.append(rel)
+    return out
+
+
 def sanear_archivos_sospechosos(cfg: Config) -> list[str]:
-    """Revisa archivos nuevos despues de Aider y elimina o reubica rutas basura.
+    """Revisa archivos nuevos (pendientes y ya commiteados en la rama) y elimina o reubica rutas basura.
 
     Si el modelo mezclo prosa con un nombre de archivo (como en el issue #203), `go vet`
-    rompe por rutas invalidas. Aca lo limpiamos antes de commitear o correr tests.
+    rompe por rutas invalidas. Aca lo limpiamos antes de cada commit y al retomar commits WIP.
     """
     acciones: list[str] = []
+    candidatos: list[tuple[str, bool]] = []  # (ruta, ya_en_git)
+    vistos: set[str] = set()
     for xy, rel in _git_status_entries(cfg):
         if "?" not in xy and "A" not in xy:
             continue
+        if rel not in vistos:
+            vistos.add(rel)
+            candidatos.append((rel, "A" in xy))
+    diff_proc = git(cfg, "diff", "--name-only", "--diff-filter=AM",
+                    f"origin/{cfg.base_branch}...HEAD", check=False)
+    for ln in diff_proc.stdout.splitlines():
+        rel = ln.strip()
+        if rel and rel not in vistos:
+            vistos.add(rel)
+            candidatos.append((rel, True))
+
+    for rel, tracked in candidatos:
         if not es_ruta_sospechosa(rel):
             continue
         full = os.path.join(cfg.repo_dir, rel)
@@ -965,12 +1073,16 @@ def sanear_archivos_sospechosos(cfg: Config) -> list[str]:
                 if not os.path.exists(dest_full):
                     os.makedirs(os.path.dirname(dest_full), exist_ok=True)
                     os.replace(full, dest_full)
+                    if tracked:
+                        git(cfg, "rm", "-f", "--cached", "--ignore-unmatch", "--", rel, check=False)
                     _limpiar_dirs_vacios(full, cfg.repo_dir)
                     msg = f"saneamiento: ruta sospechosa '{rel}' -> movi el contenido a '{destino}'"
                     log(cfg, msg)
                     acciones.append(msg)
                     continue
             os.remove(full)
+            if tracked:
+                git(cfg, "rm", "-f", "--cached", "--ignore-unmatch", "--", rel, check=False)
             _limpiar_dirs_vacios(full, cfg.repo_dir)
             razon = f"'{destino}' ya existia" if destino else "no pude deducir una ruta segura"
             msg = f"saneamiento: borre archivo con ruta sospechosa '{rel}' ({razon})"
@@ -982,13 +1094,13 @@ def sanear_archivos_sospechosos(cfg: Config) -> list[str]:
 
 
 def limpiar_espacios_finales(cfg: Config, paths: list[str] | None = None) -> list[str]:
-    """Saca espacios o tabs al final de linea en archivos de texto modificados.
+    """Saca espacios o tabs al final de linea en archivos de texto modificados en la rama.
 
     Evita que espacios sobrantes (como paso con README.md en el issue #195) ensucien el diff
     o disparen advertencias de formato. Nunca lanza excepcion: el formato jamas debe bloquear
     un commit, push o PR borrador.
     """
-    targets = paths if paths is not None else changed_files(cfg)
+    targets = paths if paths is not None else archivos_en_rama_raw(cfg)
     limpiados: list[str] = []
     for rel in targets:
         if not rel or os.path.basename(rel).startswith(".aider"):
@@ -1019,10 +1131,124 @@ def limpiar_espacios_finales(cfg: Config, paths: list[str] | None = None) -> lis
     return limpiados
 
 
-def postprocesar_cambios_aider(cfg: Config) -> None:
-    """Sanea rutas basura y limpia espacios finales despues de que corre Aider."""
+def _leer_bytes_base(cfg: Config, rel: str) -> bytes | None:
+    """Lee el contenido exacto (en bytes, sin convertir fines de linea) de un archivo en origin/<base>."""
+    if not os.path.isdir(os.path.join(cfg.repo_dir, ".git")):
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"origin/{cfg.base_branch}:{rel}"],
+            cwd=cfg.repo_dir, capture_output=True, timeout=30,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def restaurar_fines_de_linea(cfg: Config, paths: list[str] | None = None) -> list[str]:
+    """Restaura el fin de linea original (CRLF o LF) comparando cada archivo contra origin/<base>.
+
+    En el PR #284 Aider paso el README de CRLF a LF y genero 637 lineas de ruido para ~39 reales.
+    Comparando en bytes contra la base preservamos exactamente la convencion de cada archivo."""
+    targets = paths if paths is not None else archivos_en_rama_raw(cfg)
+    restaurados: list[str] = []
+    for rel in targets:
+        if not rel or os.path.basename(rel).startswith(".aider") or es_ruta_sospechosa(rel):
+            continue
+        full = os.path.join(cfg.repo_dir, rel)
+        if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        base_bytes = _leer_bytes_base(cfg, rel)
+        if not base_bytes or b"\x00" in base_bytes[:8192]:
+            continue
+        try:
+            with open(full, "rb") as f:
+                cur_bytes = f.read()
+        except OSError:
+            continue
+        if b"\x00" in cur_bytes[:8192]:
+            continue
+        crlf_base = base_bytes.count(b"\r\n")
+        lf_base = base_bytes.count(b"\n") - crlf_base
+        new_bytes = cur_bytes
+        if crlf_base > 0 and crlf_base >= lf_base:
+            # La base usa CRLF: convertimos cualquier LF suelto a CRLF.
+            if cur_bytes.count(b"\n") > cur_bytes.count(b"\r\n"):
+                new_bytes = cur_bytes.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        elif lf_base > 0 and crlf_base == 0:
+            # La base usa LF puro: quitamos CR sobrantes.
+            if b"\r\n" in cur_bytes:
+                new_bytes = cur_bytes.replace(b"\r\n", b"\n")
+        if new_bytes != cur_bytes:
+            try:
+                with open(full, "wb") as f:
+                    f.write(new_bytes)
+                restaurados.append(rel)
+            except OSError as e:
+                log(cfg, f"aviso: no pude restaurar fines de linea en '{rel}': {e}")
+    if restaurados:
+        log(cfg, f"formato: restaure fines de linea originales en {len(restaurados)} archivo(s): {', '.join(restaurados[:10])}")
+    return restaurados
+
+
+def _parse_numstat_total(stdout: str) -> int | None:
+    """Suma lineas agregadas + borradas de `git diff --numstat`. Devuelve None si es binario o vacio."""
+    total = 0
+    seen = False
+    for ln in (stdout or "").splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 3:
+            continue
+        if parts[0] == "-" or parts[1] == "-":
+            return None
+        try:
+            total += int(parts[0]) + int(parts[1])
+            seen = True
+        except ValueError:
+            continue
+    return total if seen else 0
+
+
+def detectar_y_limpiar_ruido_formato(cfg: Config, paths: list[str] | None = None) -> list[str]:
+    """Compara `git diff` normal vs `git diff -w` contra origin/<base> para frenar reformateos.
+
+    - Si un archivo solo cambio espacios/formato (0 lineas reales con -w), lo revertimos a la base.
+    - Si tiene cambios reales pero >75% del diff (>=40 lineas) es puro ruido de formato, devolvemos
+      una advertencia para que el PR quede en borrador con ese motivo."""
+    targets = paths if paths is not None else archivos_en_rama_raw(cfg)
+    warnings: list[str] = []
+    for rel in targets:
+        if not rel or os.path.basename(rel).startswith(".aider") or es_ruta_sospechosa(rel):
+            continue
+        full = os.path.join(cfg.repo_dir, rel)
+        if not os.path.isfile(full):
+            continue
+        p_plain = git(cfg, "diff", "--numstat", f"origin/{cfg.base_branch}", "--", rel, check=False)
+        p_now = git(cfg, "diff", "-w", "--numstat", f"origin/{cfg.base_branch}", "--", rel, check=False)
+        plain = _parse_numstat_total(p_plain.stdout)
+        real = _parse_numstat_total(p_now.stdout)
+        if plain is None or real is None or plain == 0:
+            continue
+        if real == 0:
+            git(cfg, "checkout", f"origin/{cfg.base_branch}", "--", rel, check=False)
+            log(cfg, f"formato: reverti '{rel}' porque solo tenia ruido de espacios/formato ({plain} lineas, 0 reales con -w)")
+        elif plain >= 40 and plain > real * 3:
+            msg = f"reformateo excesivo en '{rel}' ({plain} lineas en diff vs {real} reales ignorando espacios)"
+            log(cfg, f"formato: aviso — {msg}")
+            warnings.append(msg)
+    return warnings
+
+
+def postprocesar_cambios_aider(cfg: Config) -> list[str]:
+    """Sanea rutas basura, espacios finales, fines de linea y ruido de formato en la rama.
+
+    Devuelve advertencias de reformateo excesivo (si quedan) para mandar el PR a borrador."""
     sanear_archivos_sospechosos(cfg)
     limpiar_espacios_finales(cfg)
+    restaurar_fines_de_linea(cfg)
+    return detectar_y_limpiar_ruido_formato(cfg)
 
 
 def implementar(cfg: Config, issue: dict, message: str, deadline: Deadline, intento: str,
@@ -1071,9 +1297,67 @@ def commits_ahead(cfg: Config) -> int:
 
 # ---------------------------------------------------------------- Paso 4: verificar
 
+def extraer_fallos_go_test(output: str) -> tuple[list[str], list[str], list[str]]:
+    """Extrae de la salida de `go test` los tests concretos (`--- FAIL: TestX`), sus bloques y los paquetes.
+
+    Sirve para dos cosas: identificar tests inestables (flaky) al reintentar, y darle a Aider
+    el fallo puntual en vez de un volcado generico lleno de lineas 'ok'."""
+    names: list[str] = []
+    blocks: list[str] = []
+    pkgs: list[str] = []
+    seen_names: set[str] = set()
+    seen_pkgs: set[str] = set()
+    raw_lines = (output or "").splitlines()
+    i = 0
+    while i < len(raw_lines):
+        ln = raw_lines[i]
+        m_fail = re.match(r"^\s*--- FAIL:\s+(\S+)", ln)
+        if m_fail:
+            tname = m_fail.group(1)
+            if tname not in seen_names:
+                seen_names.add(tname)
+                names.append(tname)
+            blk = [ln]
+            j = i + 1
+            while j < len(raw_lines):
+                nxt = raw_lines[j]
+                if re.match(r"^(\s*--- (?:FAIL|PASS|SKIP):|=== RUN|PASS$|FAIL\t|ok\t|\?\s+|\$ )", nxt):
+                    break
+                blk.append(nxt)
+                j += 1
+                if len(blk) >= 40:
+                    break
+            blocks.append("\n".join(blk).rstrip())
+            i = j
+            continue
+        m_pkg = re.match(r"^FAIL\t(\S+)(?:\s+(.*))?$", ln)
+        if m_pkg:
+            pkg = m_pkg.group(1)
+            if pkg not in seen_pkgs:
+                seen_pkgs.add(pkg)
+                pkgs.append(ln.strip())
+        i += 1
+    return names, blocks, pkgs
+
+
+def extraer_flaky_de_salida(output: str) -> list[str]:
+    """Recupera los nombres de tests marcados como flaky por `verificar` en su salida."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"^\$ go test \./\.\.\. \(reintento OK; flaky: ([^)]+)\)$", output or "", re.M):
+        for item in m.group(1).split(","):
+            t = item.strip()
+            if t and t not in seen:
+                seen.add(t)
+                found.append(t)
+    return found
+
+
 def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
     """Corre lo mismo que el CI, dentro del contenedor: go vet, go test y go build.
 
+    Si `go test ./...` falla, lo reintenta una vez para descartar tests inestables (flaky):
+    si pasa en el reintento, sigue adelante y deja constancia en la salida para el PR.
     Si AGENT_SMOKE=true y hay xvfb, ademas corre el smoke test (el juego arranca y renderiza).
     Devuelve (ok, salida). La salida se le pasa a Aider si algo falla.
     """
@@ -1087,6 +1371,20 @@ def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
     for name, cmd in steps:
         proc = run(cmd, cwd=cfg.repo_dir, timeout=deadline.budget(cfg.test_timeout_min), extra_env=envgo)
         text = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0 and name == "go test ./...":
+            # Reintento unico para tests inestables (como TestHeadlessDemoFinishes en #284).
+            flaky_names, _, _ = extraer_fallos_go_test(text)
+            etiqueta = ", ".join(flaky_names) if flaky_names else "go test"
+            log(cfg, f"paso 4/6 verificar: '{name}' fallo ({etiqueta}); reintento una vez para descartar test inestable (flaky)")
+            retry = run(cmd, cwd=cfg.repo_dir, timeout=deadline.budget(cfg.test_timeout_min), extra_env=envgo)
+            retry_text = (retry.stdout or "") + (retry.stderr or "")
+            if retry.returncode == 0:
+                log(cfg, f"paso 4/6 verificar: '{name}' paso en el reintento; marco como inestable (flaky): {etiqueta}")
+                output.append(f"$ go test ./... (reintento OK; flaky: {etiqueta})\n{retry_text.strip()}")
+                continue
+            output.append(f"$ {name}\n{retry_text.strip() or text.strip()}")
+            log(cfg, f"paso 4/6 verificar: FALLO '{name}' tambien en el reintento (codigo {retry.returncode})")
+            return False, redact(tail("\n\n".join(output), cfg.log_chars))
         output.append(f"$ {name}\n{text.strip()}")
         if proc.returncode != 0:
             log(cfg, f"paso 4/6 verificar: FALLO '{name}' (codigo {proc.returncode})")
@@ -1174,21 +1472,29 @@ def archivos_para_fix(cfg: Config, output: str, max_files: int = 15) -> list[str
 
 
 def build_fix_prompt(cfg: Config, issue: dict, failed_step: str, output: str, files: list[str]) -> str:
-    """Arma el prompt de correccion con contexto del issue, paso fallido, archivos y log."""
+    """Arma el prompt de correccion con contexto del issue, paso fallido, fallos concretos y archivos."""
     n = issue["number"]
     title = (issue.get("title") or "").strip()
     body = (issue.get("body") or "").strip()[:1500]
+    _, fail_blocks, fail_pkgs = extraer_fallos_go_test(output or "")
     lines = [
         f"The verification step `{failed_step}` failed for issue #{n}: {title}.",
         "Fix the code directly in the repository files so that `go vet ./...`, `go test ./...`, "
         "and `go build ./cmd/client` pass.",
         "Do not delete or weaken tests just to make them pass unless the issue explicitly changes that behavior.",
+        "Do not reformat untouched lines or change original line endings (CRLF/LF).",
         "The relevant files are already added to the chat; edit them directly instead of asking to add files.",
     ]
     if body:
         lines += ["", "## Issue summary", body]
     if files:
         lines += ["", "## Files added to chat", *[f"- `{f}`" for f in files]]
+    if fail_pkgs or fail_blocks:
+        lines += ["", "## Concrete test failures"]
+        if fail_pkgs:
+            lines += ["Failing package(s):", *[f"- `{p}`" for p in fail_pkgs]]
+        if fail_blocks:
+            lines += ["", "```", "\n\n".join(fail_blocks)[:4000], "```"]
     lines += [
         "",
         f"## Failing output (`{failed_step}`)",
@@ -1221,14 +1527,17 @@ def implementar_y_verificar(cfg: Config, issue: dict, deadline: Deadline) -> tup
 
 
 def commit_cambios(cfg: Config, branch: str, message: str) -> bool:
-    """Commitea lo que haya sin commitear, sin los archivos de Aider.
+    """Sanea la rama y commitea lo que haya sin commitear, sin los archivos de Aider.
 
+    Corre `postprocesar_cambios_aider` antes de CADA commit (incluidos WIP, rescates y
+    publicacion) para que no se cuele ningun archivo basura, espacio final ni cambio de CRLF.
     Usa --no-verify para que ningun hook local de formato bloquee guardar el avance o un rescate.
     """
     assert_agent_branch(branch)
     current = git(cfg, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     if current != branch:
         raise SafetyError(f"estoy en la rama '{current}' y esperaba '{branch}'")
+    postprocesar_cambios_aider(cfg)
     git(cfg, "add", "-A", "--", ".", *AIDER_JUNK)
     if git(cfg, "diff", "--cached", "--quiet", check=False).returncode == 0:
         return False
@@ -1266,48 +1575,229 @@ def pr_title(issue: dict) -> str:
     return f"{title} (#n)".replace("(#n)", f"(#{n})")
 
 
-def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict | None = None) -> str:
-    """Cuerpo del PR. Si `failure` viene, explica que fallo para que el revisor sepa que mirar."""
+GO_STANDARD_METHODS = {
+    "String", "Error", "MarshalJSON", "UnmarshalJSON", "MarshalText", "UnmarshalText",
+    "ServeHTTP", "Read", "Write", "Close", "Len", "Less", "Swap", "Format", "GoString",
+    "Scan", "Value",
+}
+GO_EXPORTED_FUNC_RE = re.compile(
+    r"^\s*func\s+(?:\([^)]*\)\s+)?([A-Z][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\("
+)
+
+
+def chequear_alcance_go(cfg: Config) -> list[dict]:
+    """Detecta funciones o metodos Go exportados nuevos en la rama sin llamadas fuera de `*_test.go`.
+
+    En el PR #284 Aider agrego `MusicEnabled` y `MusicTrackEnabled`, pero nadie los llamaba en
+    el juego: los tests pasaban y el CI estaba en verde, pero el issue no se cumplia. Si pasa eso,
+    mandamos el PR a borrador explicando que simbolos quedaron sin cablear."""
+    diff_proc = git(cfg, "diff", "-U0", f"origin/{cfg.base_branch}...HEAD", "--", "*.go", check=False)
+    if not diff_proc.stdout:
+        return []
+    added_by_file: dict[str, list[str]] = {}
+    removed_by_file: dict[str, set[str]] = {}
+    cur_file = ""
+    for ln in diff_proc.stdout.splitlines():
+        if ln.startswith("+++ b/"):
+            cur_file = ln[6:].strip()
+            continue
+        if not cur_file or cur_file.endswith("_test.go"):
+            continue
+        if ln.startswith("+") and not ln.startswith("+++"):
+            m = GO_EXPORTED_FUNC_RE.match(ln[1:])
+            if m:
+                name = m.group(1)
+                if name not in GO_STANDARD_METHODS:
+                    added_by_file.setdefault(cur_file, [])
+                    if name not in added_by_file[cur_file]:
+                        added_by_file[cur_file].append(name)
+        elif ln.startswith("-") and not ln.startswith("---"):
+            m = GO_EXPORTED_FUNC_RE.match(ln[1:])
+            if m:
+                removed_by_file.setdefault(cur_file, set()).add(m.group(1))
+
+    nuevos: list[tuple[str, str]] = []
+    for fpath, names in added_by_file.items():
+        removed = removed_by_file.get(fpath, set())
+        for name in names:
+            if name not in removed:
+                nuevos.append((name, fpath))
+    if not nuevos:
+        return []
+
+    # Recorremos todos los .go de produccion (no *_test.go) buscando al menos un uso fuera de su declaracion.
+    prod_files: list[str] = []
+    for root, dirs, files in os.walk(cfg.repo_dir):
+        dirs[:] = [d for d in dirs if d not in (".git", "vendor", "node_modules")]
+        for fn in files:
+            if fn.endswith(".go") and not fn.endswith("_test.go"):
+                prod_files.append(os.path.join(root, fn))
+
+    sin_uso: list[dict] = []
+    for name, decl_file in nuevos:
+        word_re = re.compile(rf"\b{re.escape(name)}\b")
+        decl_re = re.compile(rf"^\s*func\s+(?:\([^)]*\)\s+)?{re.escape(name)}\s*(?:\[[^\]]*\])?\s*\(")
+        used = False
+        for full in prod_files:
+            try:
+                with open(full, encoding="utf-8", errors="ignore") as f:
+                    for raw_ln in f:
+                        code_ln = raw_ln.split("//", 1)[0]
+                        if not code_ln.strip() or decl_re.match(code_ln):
+                            continue
+                        if word_re.search(code_ln):
+                            used = True
+                            break
+            except OSError:
+                continue
+            if used:
+                break
+        if not used:
+            sin_uso.append({"name": name, "file": decl_file})
+    if sin_uso:
+        detalle = ", ".join(f"{x['name']} ({x['file']})" for x in sin_uso[:8])
+        log(cfg, f"alcance: encontre {len(sin_uso)} funcion(es)/metodo(s) exportados sin uso fuera de tests: {detalle}")
+    return sin_uso
+
+
+VISUAL_ASSET_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".glsl", ".fs", ".vs", ".frag", ".vert", ".ttf", ".otf")
+VISUAL_PATH_RE = re.compile(r"(?:^|/)(?:cmd/client/screens/|assets/(?:sprites|textures|ui|fonts|shaders)/|[^/]*(?:render|shader|sprite|hud|banner|overlay|particle|camera)[^/]*\.go$)", re.I)
+
+
+def es_cambio_visual(files: list[str]) -> list[str]:
+    """Devuelve los archivos de la rama que indican un cambio visual (requiere capturas con scripts/pr-shots.sh)."""
+    visual: list[str] = []
+    for rel in files or []:
+        norm = rel.replace("\\", "/").lstrip("./")
+        if norm.endswith("_test.go"):
+            continue
+        if norm.startswith("cmd/client/screens/") or VISUAL_PATH_RE.search(norm):
+            visual.append(norm)
+        elif norm.startswith("assets/") and norm.lower().endswith(VISUAL_ASSET_EXTS):
+            visual.append(norm)
+    return visual
+
+
+def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict | None = None,
+            draft_reasons: list[str] | None = None, flaky_tests: list[str] | None = None,
+            visual_files: list[str] | None = None, open_decisions: list[str] | None = None,
+            unused_exports: list[dict] | None = None, touched_files: list[str] | None = None) -> str:
+    """Cuerpo del PR siguiendo la plantilla oficial del equipo (.github/pull_request_template.md).
+
+    Si `failure` o `draft_reasons` vienen, explica claramente por que quedo en borrador."""
     n = int(issue["number"])
+    title = (issue.get("title") or f"issue #{n}").strip()
     summary = (summary or "").strip()
-    lines = [
-        f"Closes #{n}",
-        "",
-        "## Resumen",
-        summary[:3000] or f"Implementa el issue #{n}.",
-        "",
-    ]
+    draft_reasons = list(draft_reasons or [])
+    flaky_tests = list(flaky_tests or [])
+    visual_files = list(visual_files or [])
+    open_decisions = list(open_decisions or [])
+    unused_exports = list(unused_exports or [])
+    touched_files = list(touched_files or [])
+    asset_files = [f for f in touched_files if f.startswith("assets/")]
+
+    is_draft = bool(failure or draft_reasons)
+    resumen_corto = summary.splitlines()[0][:240] if summary else f"Implementa lo pedido en el issue #{n} ({title})."
+
+    if visual_files:
+        capturas_txt = (
+            "Pendiente de capturas (cambio visual detectado en "
+            + ", ".join(f"`{f}`" for f in visual_files[:5])
+            + "). Queda en borrador hasta sumar 1 a 3 capturas del cambio concreto con:\n"
+            + "`scripts/pr-shots.sh --edit <n° de PR> \"/tmp/shots/x.png=qué se ve\"`."
+        )
+    else:
+        capturas_txt = "N/A (cambio sin efecto visual directo)."
+
+    if asset_files:
+        assets_txt = "\n".join(f"- `{f}` (revisar licencia y créditos si corresponde)" for f in asset_files[:10])
+    else:
+        assets_txt = "Sin assets nuevos."
+
+    riesgo = "Medio" if (is_draft or visual_files) else "Bajo"
+    riesgo_motivo = (
+        "PR en borrador generado por el agente local; revisar los motivos pendientes abajo antes de marcarlo listo."
+        if is_draft else
+        "Cambio acotado al issue con verificacion local en verde; requiere revision humana antes de mergear."
+    )
+
     if failure:
+        step = failure.get("failed_step") or "verificacion local"
+        verif_line = f"- Verificacion en el contenedor del agente: fallo `{step}` (ver detalle abajo)."
+    else:
+        verif_line = "- Verificado en el contenedor del agente: `go vet ./...`, `go test ./...` y `go build ./cmd/client`."
+
+    lines = [
+        "## Qué cambia para el jugador",
+        resumen_corto,
+        "",
+        "## Por qué",
+        f"Resuelve el issue #{n}: {title}.",
+        "",
+        "## Cómo probarlo (2 minutos)",
+        "1. Ejecutar `go test ./...` en el repo.",
+        "2. Correr el cliente (`go run ./cmd/client`) en el modo/escena correspondiente al issue.",
+        f"3. Verificar los criterios de aceptacion del issue #{n}.",
+        "",
+        "## Capturas / clip",
+        capturas_txt,
+        "",
+        "## Assets",
+        assets_txt,
+        "",
+        "## Riesgo",
+        f"{riesgo} — {riesgo_motivo}",
+        "",
+        "---",
+        "",
+        "## Detalle técnico",
+        f"- Rama `{branch}`, creada desde `{cfg.base_branch}`.",
+        verif_line,
+    ]
+    if touched_files:
+        lines.append("- Archivos tocados: " + ", ".join(f"`{f}`" for f in touched_files[:15]))
+    if flaky_tests:
+        lines.append(
+            f"- Tests inestables (flaky) detectados en verificacion local (fallaron en el primer intento y pasaron al reintentar): "
+            + ", ".join(f"`{t}`" for t in flaky_tests)
+        )
+    if summary:
+        lines += ["", "### Resumen del agente", summary[:3000]]
+
+    if is_draft:
         logs = issue_log_files(cfg, n)
+        lines += ["", "## ⚠️ Trabajo incompleto (PR en borrador)", ""]
+        if failure:
+            lines.append(f"- Fallo de verificacion/ejecucion: **{failure.get('reason', 'desconocido')}**.")
+            if failure.get("failed_step"):
+                lines.append(f"- Paso que fallo: `{failure['failed_step']}`")
+        for r in draft_reasons:
+            lines.append(f"- {r}")
+        if unused_exports:
+            lines += ["", "Funciones/metodos Go exportados nuevos sin llamadas fuera de `*_test.go`:"]
+            lines += [f"- `{x['name']}` en `{x['file']}`" for x in unused_exports[:15]]
+        if open_decisions:
+            lines += ["", "Decisiones abiertas reservadas a Samuel (confirmar antes de mergear):"]
+            lines += [f"- {d}" for d in open_decisions]
         lines += [
-            "## ⚠️ Trabajo incompleto (PR en borrador)",
-            "",
-            f"El agente local no pudo dejar esto listo. Motivo: **{failure.get('reason', 'desconocido')}**.",
-            *( [f"- Paso que fallo: `{failure['failed_step']}`"] if failure.get("failed_step") else [] ),
             "",
             "Queda como borrador para que una persona lo revise y lo termine. "
             "Cuando este bien, se puede marcar como listo para revision.",
-            "",
         ]
-        if failure.get("log_text"):
-            lines += ["<details><summary>Final de la salida que fallo</summary>", "", "```",
-                      redact(tail(failure["log_text"], 3000).strip()), "```", "</details>", ""]
+        if failure and failure.get("log_text"):
+            lines += ["", "<details><summary>Final de la salida que fallo</summary>", "", "```",
+                      redact(tail(failure["log_text"], 3000).strip()), "```", "</details>"]
         if logs:
-            lines += ["Logs del agente (en la Mac mini, `data/agent/logs/`):", ""]
+            lines += ["", "Logs del agente (en la Mac mini, `data/agent/logs/`):", ""]
             lines += [f"- `{name}`" for name in logs[-8:]]
-            lines += [f"- `agente-{now_local(cfg).strftime('%Y%m%d')}.log` (log principal)", ""]
-    if failure:
-        step = failure.get("failed_step") or "verificacion local"
-        verif_line = f"- Verificacion en el contenedor del agente: fallo `{step}` (ver detalle arriba)."
-    else:
-        verif_line = "- Verificado en el contenedor del agente: `go vet ./...`, `go test ./...` y `go build ./cmd/client`."
+            lines += [f"- `agente-{now_local(cfg).strftime('%Y%m%d')}.log` (log principal)"]
+
     lines += [
-        "## Como se hizo",
-        f"- Rama `{branch}`, creada desde `{cfg.base_branch}`.",
-        verif_line,
         "",
         "> 🤖 PR generado por el agente local de la Mac mini (Aider + modelo del proxy de 4Geeks). "
         "Necesita revision humana (Tito) antes de mergear: revisar el codigo, las capturas y el checklist de la plantilla.",
+        "",
+        f"Closes #{n}",
     ]
     return "\n".join(lines)
 
@@ -1330,7 +1820,8 @@ def buscar_pr_de_rama(cfg: Config, branch: str) -> dict | None:
 
 
 def abrir_o_actualizar_pr(cfg: Config, issue: dict, branch: str, summary: str, dry_run: bool,
-                         draft: bool, failure: dict | None = None) -> dict | None:
+                         draft: bool, failure: dict | None = None,
+                         pr_meta: dict | None = None) -> dict | None:
     """Abre el PR de la rama, o actualiza el que ya exista (por ejemplo un borrador abierto antes).
 
     - `draft=True`: PR en borrador (trabajo incompleto, para revisar igual).
@@ -1339,7 +1830,16 @@ def abrir_o_actualizar_pr(cfg: Config, issue: dict, branch: str, summary: str, d
     assert_agent_branch(branch)
     n = int(issue["number"])
     title = pr_title(issue)
-    body = pr_body(cfg, issue, summary, branch, failure)
+    meta = pr_meta or {}
+    body = pr_body(
+        cfg, issue, summary, branch, failure,
+        draft_reasons=meta.get("draft_reasons"),
+        flaky_tests=meta.get("flaky_tests"),
+        visual_files=meta.get("visual_files"),
+        open_decisions=meta.get("open_decisions"),
+        unused_exports=meta.get("unused_exports"),
+        touched_files=meta.get("touched_files"),
+    )
     tipo = "borrador" if draft else "listo para revision"
     if dry_run:
         log(cfg, f"[dry-run] paso 5/6 abrir_pr: no abro PR ({tipo}). Titulo: {title}\n{body}")
@@ -1369,7 +1869,7 @@ def abrir_o_actualizar_pr(cfg: Config, issue: dict, branch: str, summary: str, d
         # Carrera o PR creado a mano: si GitHub dice que ya existe, lo buscamos y actualizamos.
         existente = buscar_pr_de_rama(cfg, branch)
         if existente:
-            return abrir_o_actualizar_pr(cfg, issue, branch, summary, dry_run, draft, failure)
+            return abrir_o_actualizar_pr(cfg, issue, branch, summary, dry_run, draft, failure, pr_meta=pr_meta)
         raise AgentError("no pude abrir el PR", redact(proc.stderr.strip()))
     url = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else ""
     m = re.search(r"/pull/(\d+)", url)
@@ -1469,10 +1969,12 @@ def vigilar_ci(cfg: Config, state: dict, dry_run: bool) -> None:
                      f"lo paso a borrador y lo dejo para revision humana")
             if not w.get("gave_up_comment") and not dry_run:
                 gh_ok(cfg, ["pr", "ready", str(pr), "-R", cfg.repo, "--undo"], f"pasar el PR #{pr} a borrador")
-                gh_ok(cfg, ["pr", "comment", str(pr), "-R", cfg.repo, "--body",
-                           f"🤖 El agente local intento arreglar el CI {attempts} vez/veces y sigue en rojo. "
-                           f"Pase el PR a borrador. Queda para revision humana."],
-                      f"comentar en el PR #{pr}")
+                comment_pr(
+                    cfg, int(pr),
+                    f"🤖 El agente local intento arreglar el CI {attempts} vez/veces y sigue en rojo. "
+                    f"Pase el PR a borrador. Queda para revision humana.",
+                    dry_run=False,
+                )
                 set_labels(cfg, int(w["issue"]), [LABEL_FAIL, LABEL_PR], [LABEL_DOING], dry_run)
                 w["gave_up_comment"] = True
             marcar_ci_en_checkpoint(cfg, int(w["issue"]), "failure", dry_run)
@@ -1531,7 +2033,9 @@ class Run:
         self.resume = resume
         self.deadline = Deadline(cfg.issue_timeout_min)
         self.branch = cp.get("branch", "")
-        self.failure: dict | None = None     # motivo por el que el PR queda en borrador
+        self.failure: dict | None = None     # fallo duro (tests/build/timeout/corte)
+        self.draft_reasons: list[str] = []   # motivos adicionales de borrador (alcance, formato, visual, decisiones)
+        self.flaky_tests: list[str] = list(cp.get("flaky_tests") or [])
         self.result = ""                     # 'pr_listo' | 'pr_borrador' | 'sin_cambios' | 'sin_pr' | 'dry_run'
         self.pr: dict | None = cp.get("pr")
         self.would = ""                      # que hubiera pasado (solo dry-run)
@@ -1639,6 +2143,9 @@ def etapa_verificar(run: Run) -> None:
             log(cfg, f"el intento de arreglo {fixes} no modifico ningun archivo; corto los reintentos y paso a PR borrador")
             break
         ok, out = verificar(cfg, run.deadline)
+    flaky = extraer_flaky_de_salida(out)
+    run.flaky_tests = flaky
+    cp["flaky_tests"] = flaky
     cp["tests_ok"] = ok
     cp["tests_tail"] = tail(out, 3000)
     if not ok:
@@ -1650,46 +2157,83 @@ def etapa_verificar(run: Run) -> None:
 
 
 def etapa_publicar(run: Run) -> None:
-    """Push final + PR: listo si todo paso, borrador si algo fallo."""
+    """Sanea, chequea alcance/formato/capturas/decisiones, hace push final y abre/actualiza el PR."""
     cfg = run.cfg
     n = run.n
     asegurar_en_rama(cfg, run.branch)
+    # Saneamos antes del commit final y revisamos si quedo reformateo excesivo en la rama.
+    format_warnings = postprocesar_cambios_aider(cfg)
     commit_cambios(cfg, run.branch, f"wip: cambios pendientes del agente local en #{n}\n\nRefs #{n}.")
     if commits_ahead(cfg) == 0:
         sin_cambios(run, "no quedo ningun cambio commiteado")
         return
 
-    draft = run.failure is not None
+    touched = archivos_modificados_en_rama(cfg)
+    unused_exports = chequear_alcance_go(cfg)
+    visual_files = es_cambio_visual(touched)
+    open_decisions = detectar_decisiones_abiertas(run.issue)
+
+    draft_reasons = list(run.draft_reasons)
+    if unused_exports:
+        detalle = ", ".join(f"`{x['name']}` ({x['file']})" for x in unused_exports[:6])
+        draft_reasons.append(f"alcance incompleto: funciones/metodos exportados nuevos sin llamadas fuera de tests: {detalle}")
+    for w in format_warnings:
+        draft_reasons.append(f"formato: {w}")
+    if visual_files:
+        draft_reasons.append(
+            "cambio visual: faltan capturas con `scripts/pr-shots.sh` antes de marcarlo listo para revision"
+        )
+    if open_decisions:
+        draft_reasons.append(
+            "decisiones abiertas reservadas a Samuel: confirmar antes de mergear"
+        )
+
+    pr_meta = {
+        "draft_reasons": draft_reasons,
+        "flaky_tests": run.flaky_tests,
+        "visual_files": visual_files,
+        "open_decisions": open_decisions,
+        "unused_exports": unused_exports,
+        "touched_files": touched,
+    }
+    draft = (run.failure is not None) or bool(draft_reasons)
+    # Ponemos agente:fallo cuando hubo fallo tecnico (tests/build/corte/alcance/formato),
+    # no cuando el PR es borrador solo porque falta una captura visual o decision de Samuel.
+    hard_fail = (run.failure is not None) or bool(unused_exports) or bool(format_warnings)
+    motivo_borrador = (
+        run.failure["reason"] if run.failure
+        else ("; ".join(draft_reasons) if draft_reasons else "trabajo incompleto")
+    )
+
     if run.dry_run:
         abrir_o_actualizar_pr(cfg, run.issue, run.branch, cp_summary(run), dry_run=True, draft=draft,
-                             failure=run.failure)
+                             failure=run.failure, pr_meta=pr_meta)
         run.result = "dry_run"
         run.would = (f"hubiera hecho push de {run.branch} y "
-                     + ("abierto (o actualizado) un PR en BORRADOR porque: " + run.failure["reason"]
+                     + ("abierto (o actualizado) un PR en BORRADOR porque: " + motivo_borrador
                         if draft else "abierto (o actualizado) un PR listo para revision")
-                     + f", y puesto el label '{LABEL_PR}'" + (f" y '{LABEL_FAIL}'" if draft else ""))
+                     + f", y puesto el label '{LABEL_PR}'" + (f" y '{LABEL_FAIL}'" if hard_fail else ""))
         return
 
-    # Commit final prolijo solo si todo esta bien; si no, dejamos los WIP como estan.
-    if not draft:
-        pass
     push_rama(cfg, run.branch, dry_run=False)
     run.mark("pushed")
     pr = abrir_o_actualizar_pr(cfg, run.issue, run.branch, cp_summary(run), dry_run=False, draft=draft,
-                               failure=run.failure)
+                               failure=run.failure, pr_meta=pr_meta)
     run.pr = pr
     run.mark("pr_opened", pr=pr)
     if draft:
-        set_labels(cfg, n, [LABEL_FAIL, LABEL_PR], [LABEL_DOING], dry_run=False)
+        add_labels = [LABEL_FAIL, LABEL_PR] if hard_fail else [LABEL_PR]
+        rem_labels = [LABEL_DOING] if hard_fail else [LABEL_DOING, LABEL_FAIL]
+        set_labels(cfg, n, add_labels, rem_labels, dry_run=False)
         comment_issue(cfg, n, "\n".join([
-            "🤖 **El agente local abrio un PR en borrador para este issue, pero no quedo listo.**",
+            "🤖 **El agente local abrio un PR en borrador para este issue.**",
             "",
             f"PR: {pr.get('url') if pr else '(sin url)'}",
-            f"Motivo: {run.failure['reason']}.",
+            f"Motivo: {motivo_borrador}.",
             "",
-            f"El PR se puede revisar igual. Labels: `{LABEL_FAIL}` y `{LABEL_PR}`.",
+            f"El PR se puede revisar igual. Labels: {', '.join(f'`{l}`' for l in add_labels)}.",
         ]), dry_run=False)
-        run.cp["status"] = "failed"
+        run.cp["status"] = "failed" if hard_fail else "done"
         run.mark("done")
         run.result = "pr_borrador"
     else:
@@ -1757,6 +2301,7 @@ def rescatar(run: Run, motivo: str, log_text: str = "") -> None:
             else:
                 run.failure = {"reason": f"{run.failure['reason']}; ademas: {motivo}",
                                "log_text": run.failure.get("log_text", "") or log_text}
+            postprocesar_cambios_aider(cfg)
             guardar_wip(run, f"wip: trabajo interrumpido del agente local en #{run.n}\n\nRefs #{run.n}.")
             etapa_publicar(run)
         except (Exception, Interrupted) as e:
@@ -1915,6 +2460,12 @@ def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, resta
     if only is None and not retomando and done >= cfg.max_issues_per_day:
         log(cfg, f"llegue al limite de {cfg.max_issues_per_day} issues por dia ({done} hoy); no tomo otro")
         return
+    if only is None and not retomando and cfg.max_open_prs > 0:
+        abiertos = contar_prs_abiertos(cfg)
+        if abiertos >= cfg.max_open_prs:
+            log(cfg, f"hay {abiertos} PR(s) abiertos (tope MAX_OPEN_PRS={cfg.max_open_prs}); "
+                     f"no tomo un issue nuevo hasta que se mergeen o cierren")
+            return
 
     ensure_labels(cfg, dry_run)
     if not dry_run:

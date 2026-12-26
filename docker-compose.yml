@@ -82,6 +82,8 @@ services:
       TZ: America/Argentina/Buenos_Aires
       DATA_DIR: /data
       MAX_ISSUES_PER_DAY: ${MAX_ISSUES_PER_DAY:-3}
+      MAX_OPEN_PRS: ${MAX_OPEN_PRS:-5}
+      AGENT_COMMENTS: ${AGENT_COMMENTS:-false}
       ISSUE_TIMEOUT_MINUTES: ${ISSUE_TIMEOUT_MINUTES:-45}
     volumes:
       - ./data:/data
