@@ -267,3 +267,39 @@ def build_fix_prompt(cfg: Config, issue: dict, failed_step: str, output: str, fi
     return "\n".join(lines)
 
 
+
+
+def build_wiring_prompt(cfg: Config, issue: dict, unused: list[dict], files: list[str],
+                        decisions: list[str] | None = None) -> str:
+    """Prompt de arreglo cuando hay simbolos Go exportados nuevos que el juego no usa.
+
+    Le decimos a Aider exactamente que simbolos quedaron sueltos y donde deberian cablearse,
+    porque 'algo no se usa' sin nombres lo lleva a borrar codigo o a agregar mas tests."""
+    n = issue["number"]
+    wiring_points = sugerir_puntos_de_cableado(issue, cfg.repo_dir)
+    lines = [
+        f"The implementation for issue #{n} ({(issue.get('title') or '').strip()}) compiles and passes tests, "
+        "but some NEW exported Go symbols are never used by the game outside *_test.go files.",
+        "A symbol only counts as wired if production code (non-test .go files) that the game actually runs uses it. "
+        "A call from another new symbol that is itself unused does NOT count, and neither do tests.",
+        "",
+        "## Unwired symbols",
+        *[f"- `{x['name']}` declared in `{x['file']}`" for x in unused],
+        "",
+        "## What to do",
+        "- Wire each symbol into the real game flow so the issue's behavior actually happens when playing.",
+    ]
+    if wiring_points:
+        lines.append("- Likely wiring points for this issue: " + ", ".join(f"`{p}`" for p in wiring_points) + ".")
+    lines += [
+        "- If a symbol is redundant because the game already uses an equivalent one, remove it instead of leaving dead code.",
+        "- Do not just add tests or comments that mention the symbol.",
+        "- Do NOT reformat untouched lines or change original line endings (CRLF/LF).",
+        "- Keep `go vet ./...`, `go test ./...` and `go build ./cmd/client` passing.",
+    ]
+    if decisions:
+        lines += ["", "## Binding decisions from Samuel (MUST keep these applied)", *[f"- {d}" for d in decisions]]
+    if files:
+        lines += ["", "## Files added to chat", *[f"- `{f}`" for f in files]]
+    lines += ["", "Reply with a short plain-text summary in Spanish (NO raw code or diffs) of what you changed."]
+    return "\n".join(lines)

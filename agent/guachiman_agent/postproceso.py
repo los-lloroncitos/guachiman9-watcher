@@ -315,7 +315,9 @@ def postprocesar_cambios_aider(cfg: Config, report=None) -> list[str]:
     formateados = formatear_go(cfg)
     limpiados = limpiar_espacios_finales(cfg)
     restaurados = restaurar_fines_de_linea(cfg)
-    warnings = detectar_y_limpiar_ruido_formato(cfg)
+    # Markdown: devolver a la base las lineas que solo cambiaron de formato (antes de medir el ruido).
+    md_corregidos, md_avisos = limpiar_reformateo_markdown(cfg)
+    warnings = detectar_y_limpiar_ruido_formato(cfg) + md_avisos
     if report is not None:
         for a in saneados:
             report.registrar_postproceso(a)
@@ -325,8 +327,193 @@ def postprocesar_cambios_aider(cfg: Config, report=None) -> list[str]:
             report.registrar_postproceso(f"espacios finales limpiados en {len(limpiados)} archivo(s): {', '.join(limpiados[:8])}")
         if restaurados:
             report.registrar_postproceso(f"fines de línea restaurados en {len(restaurados)} archivo(s): {', '.join(restaurados[:8])}")
+        if md_corregidos:
+            report.registrar_postproceso(f"Markdown: lineas solo reformateadas restauradas desde la base en {', '.join(md_corregidos[:8])}")
         for w in warnings:
             report.registrar_postproceso(f"alerta de formato: {w}")
     return warnings
 
 
+
+
+def _partir_lineas_md(data: bytes) -> list[bytes]:
+    """Parte en lineas conservando el fin de linea exacto (\r\n o \n) de cada una."""
+    return data.splitlines(keepends=True)
+
+
+def _texto_linea_md(linea: bytes) -> str:
+    return linea.decode("utf-8", errors="replace").rstrip("\r\n")
+
+
+_MD_LISTA_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])\s+")
+_MD_SEP_TABLA_RE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$")
+
+
+def normalizar_linea_md(linea: str) -> str:
+    """Forma 'cosmetica' de una linea Markdown: ignora lo que no cambia el contenido.
+
+    Ignora espacios al principio/fin, espacios repetidos, el relleno de tablas (`| a |  b |`
+    vs `|a|b|`), el tipo de vinieta (`-`, `*`, `+`) y el separador de tablas (`|---|---|`
+    vs `| --- | --- |`). Si dos lineas normalizan igual, la diferencia es solo de formato."""
+    s = linea.replace("\t", " ").strip()
+    if _MD_SEP_TABLA_RE.match(s):
+        return "|---|"
+    if "|" in s:
+        celdas = [c.strip() for c in s.strip("|").split("|")]
+        return "| " + " | ".join(re.sub(r"\s+", " ", c) for c in celdas) + " |"
+    s = _MD_LISTA_RE.sub(lambda m: m.group(1) + "- ", s)
+    return re.sub(r"\s+", " ", s)
+
+
+def _normalizar_bloque_md(lineas: list[bytes]) -> str:
+    """Normaliza un bloque entero uniendo sus lineas: asi tambien ignoramos cambios de corte de linea."""
+    partes = [normalizar_linea_md(_texto_linea_md(l)) for l in lineas]
+    return re.sub(r"\s+", " ", " ".join(p for p in partes if p)).strip()
+
+
+def restaurar_markdown_cosmetico(base: bytes, actual: bytes) -> bytes:
+    """Reconstruye un .md quedandose con las lineas de la base donde el cambio es solo cosmetico.
+
+    Aider suele reescribir parrafos enteros del README: en el PR #287 paso a CRLF lineas que en
+    main estaban en LF y borro dos espacios finales, y el diff mostro ~40 lineas 'cambiadas' que
+    decian lo mismo. Aca alineamos base y version nueva por su forma normalizada y, en cada
+    bloque reemplazado, si el contenido normalizado coincide devolvemos las lineas originales
+    de la base (con su fin de linea). Los cambios reales se conservan tal cual."""
+    import difflib
+
+    a = _partir_lineas_md(base)
+    b = _partir_lineas_md(actual)
+    na = [normalizar_linea_md(_texto_linea_md(l)) for l in a]
+    nb = [normalizar_linea_md(_texto_linea_md(l)) for l in b]
+    salida: list[bytes] = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, na, nb, autojunk=False).get_opcodes():
+        if tag == "equal":
+            # Mismo contenido: usamos la linea de la base para recuperar espacios y fin de linea originales.
+            salida.extend(a[i1:i2])
+        elif tag == "delete":
+            if _normalizar_bloque_md(a[i1:i2]) == "":
+                salida.extend(a[i1:i2])  # solo se borraron lineas vacias: cosmetico
+            # si no, es un borrado real: no lo copiamos
+        elif tag == "insert":
+            if _normalizar_bloque_md(b[j1:j2]) != "":
+                salida.extend(b[j1:j2])
+        else:  # replace
+            if _normalizar_bloque_md(a[i1:i2]) == _normalizar_bloque_md(b[j1:j2]):
+                salida.extend(a[i1:i2])
+            else:
+                corte = _prefijo_reflujo_md(a[i1:i2], b[j1:j2])
+                if corte is None:
+                    salida.extend(b[j1:j2])
+                else:
+                    # El bloque viejo solo se re-corto en otras lineas y despues vienen lineas nuevas.
+                    salida.extend(a[i1:i2])
+                    salida.extend(b[j1 + corte:j2])
+    return b"".join(salida)
+
+
+def _prefijo_reflujo_md(viejas: list[bytes], nuevas: list[bytes]) -> int | None:
+    """Si las primeras lineas de `nuevas` son `viejas` solo re-cortadas, devuelve cuantas son.
+
+    Pasa cuando Aider re-acomoda un parrafo y justo despues agrega contenido nuevo: el diff
+    junta todo en un mismo bloque. Solo aceptamos el caso si el corte cae en un limite de
+    parrafo (linea vacia o fin del bloque), para no partir un parrafo con cambios reales."""
+    objetivo = _normalizar_bloque_md(viejas)
+    if not objetivo or len(viejas) == 0:
+        return None
+    for k in range(1, len(nuevas)):
+        if _normalizar_bloque_md(nuevas[:k]) != objetivo:
+            continue
+        anterior_vacia = _texto_linea_md(nuevas[k - 1]).strip() == ""
+        siguiente_vacia = _texto_linea_md(nuevas[k]).strip() == ""
+        if anterior_vacia or siguiente_vacia:
+            return k
+    return None
+
+
+def quedan_cambios_cosmeticos_md(base: bytes, actual: bytes) -> bool:
+    """True si entre base y actual todavia hay un bloque cuyo unico cambio es de formato."""
+    import difflib
+
+    a = _partir_lineas_md(base)
+    b = _partir_lineas_md(actual)
+    na = [normalizar_linea_md(_texto_linea_md(l)) for l in a]
+    nb = [normalizar_linea_md(_texto_linea_md(l)) for l in b]
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, na, nb, autojunk=False).get_opcodes():
+        if tag == "equal":
+            if a[i1:i2] != b[j1:j2]:
+                return True
+        elif tag in ("replace", "delete", "insert"):
+            if _normalizar_bloque_md(a[i1:i2]) == _normalizar_bloque_md(b[j1:j2]):
+                return True
+    return False
+
+
+def limpiar_reformateo_markdown(cfg: Config, paths: list[str] | None = None) -> tuple[list[str], list[str]]:
+    """Restaura en los .md de la rama las lineas que Aider solo reformateo.
+
+    Devuelve (archivos_corregidos, advertencias). Una advertencia significa que no se pudo
+    dejar el diff limpio de reformateos y el PR debe quedar en borrador con ese motivo."""
+    targets = paths if paths is not None else archivos_en_rama_raw(cfg)
+    corregidos: list[str] = []
+    advertencias: list[str] = []
+    for rel in targets:
+        if not rel or not rel.lower().endswith(".md") or es_ruta_sospechosa(rel):
+            continue
+        full = os.path.join(cfg.repo_dir, rel)
+        if not os.path.isfile(full) or os.path.islink(full):
+            continue
+        base = _leer_bytes_base(cfg, rel)
+        if base is None:
+            continue  # archivo nuevo: no hay base contra la cual comparar
+        try:
+            with open(full, "rb") as f:
+                actual = f.read()
+        except OSError:
+            continue
+        if actual == base:
+            continue
+        try:
+            nuevo = restaurar_markdown_cosmetico(base, actual)
+            if nuevo != actual:
+                with open(full, "wb") as f:
+                    f.write(nuevo)
+                corregidos.append(rel)
+                log(cfg, f"markdown: restaure en '{rel}' lineas que solo cambiaban de formato (espacios, fin de linea, vinetas o cortes)")
+            if quedan_cambios_cosmeticos_md(base, nuevo):
+                msg = f"quedan lineas reformateadas sin cambio de contenido en '{rel}' y no pude restaurarlas"
+                advertencias.append(msg)
+                log(cfg, f"markdown: aviso — {msg}")
+        except Exception as e:  # nunca frenar el commit por el formato
+            msg = f"no pude revisar el reformateo de '{rel}': {redact(str(e))[:120]}"
+            advertencias.append(msg)
+            log(cfg, f"markdown: aviso — {msg}")
+    return corregidos, advertencias
+
+
+def verificar_gofmt_final(cfg: Config, report=None) -> list[str]:
+    """Justo antes del commit final y del PR: `gofmt -w` sobre los .go tocados y `gofmt -l` para confirmar.
+
+    Por que otra vez si el post-proceso ya formatea: entre medio Aider pudo corregir cosas, y un
+    archivo puede quedar sin formatear si `gofmt -w` fallo (por ejemplo, error de sintaxis) o si
+    gofmt no esta instalado. Devuelve los motivos para mandar el PR a borrador (vacio si esta limpio)."""
+    go_files = archivos_go_tocados(cfg)
+    if not go_files:
+        return []
+    try:
+        proc = config.run(["gofmt", "-w", *go_files], cwd=cfg.repo_dir, timeout=60)
+    except OSError as e:
+        return [f"gofmt: no pude ejecutar gofmt ({redact(str(e))[:120]})"]
+    if proc.returncode != 0:
+        detalle = redact((proc.stderr or proc.stdout or "").strip())[:200]
+        return [f"gofmt -w fallo en los .go tocados: {detalle or 'codigo ' + str(proc.returncode)}"]
+    try:
+        chk = config.run(["gofmt", "-l", *go_files], cwd=cfg.repo_dir, timeout=60)
+    except OSError as e:
+        return [f"gofmt: no pude ejecutar gofmt -l ({redact(str(e))[:120]})"]
+    sucios = [ln.strip() for ln in (chk.stdout or "").splitlines() if ln.strip()]
+    if chk.returncode != 0 or sucios:
+        return [f"gofmt -l no quedo limpio: {', '.join(sucios[:8]) or 'codigo ' + str(chk.returncode)}"]
+    log(cfg, f"formato: gofmt -l limpio en {len(go_files)} archivo(s) Go antes de publicar")
+    if report is not None:
+        report.registrar_postproceso(f"gofmt -l verificado limpio antes del PR ({len(go_files)} archivo(s) Go)")
+    return []

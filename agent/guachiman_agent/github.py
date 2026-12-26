@@ -250,7 +250,8 @@ def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict |
             draft_reasons: list[str] | None = None, flaky_tests: list[str] | None = None,
             visual_files: list[str] | None = None, open_decisions: list[str] | None = None,
             unused_exports: list[dict] | None = None, touched_files: list[str] | None = None,
-            env_failures: list[str] | None = None, applied_decisions: list[str] | None = None) -> str:
+            env_failures: list[str] | None = None, applied_decisions: list[str] | None = None,
+            replaced_prs: list[int] | None = None) -> str:
     """Cuerpo del PR siguiendo la plantilla oficial del equipo (.github/pull_request_template.md).
 
     Si `failure` o `draft_reasons` vienen, explica claramente por que quedo en borrador."""
@@ -374,6 +375,11 @@ def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict |
             lines += [f"- `{name}`" for name in logs[-8:]]
             lines += [f"- `agente-{now_local(cfg).strftime('%Y%m%d')}.log` (log principal)"]
 
+    if replaced_prs:
+        # Sin comentarios en GitHub: el aviso de reemplazo va en el cuerpo del PR nuevo.
+        lines += ["", "Reemplaza a " + ", ".join(f"#{p}" for p in replaced_prs)
+                  + " (PR anterior del agente para el mismo issue, cerrado sin comentarios)."]
+
     lines += [
         "",
         "> 🤖 PR generado por el agente local de la Mac mini (Aider + modelo del proxy de 4Geeks). "
@@ -417,6 +423,7 @@ def abrir_o_actualizar_pr(cfg: Config, issue: dict, branch: str, summary: str, d
         touched_files=meta.get("touched_files"),
         env_failures=meta.get("env_failures"),
         applied_decisions=meta.get("applied_decisions"),
+        replaced_prs=meta.get("replaced_prs"),
     )
     tipo = "borrador" if draft else "listo para revision"
     if dry_run:
@@ -593,3 +600,43 @@ def check_gh_auth(cfg: Config) -> None:
         log(cfg, "aviso: GH_TOKEN no esta definido; gh y git solo funcionan si ya hay sesion")
 
 
+
+
+def buscar_prs_anteriores_del_issue(cfg: Config, issue_number: int, branch: str) -> list[dict]:
+    """PRs abiertos del agente para el MISMO issue pero desde OTRA rama agente/<n>-*.
+
+    Caso real: #284 y #287 eran dos PRs del issue #195 desde ramas distintas, y #284 seguia
+    contando para el tope de 5 PRs abiertos aunque ya estaba reemplazado. Solo miramos ramas
+    `agente/<n>-`: nunca tocamos PRs de otras personas ni de otros issues."""
+    prs = gh_json(["pr", "list", "-R", cfg.repo, "--state", "open", "--limit", "200",
+                   "--json", "number,url,headRefName,isDraft"]) or []
+    patron = re.compile(rf"^agente/{int(issue_number)}-")
+    anteriores = []
+    for pr in prs:
+        head = pr.get("headRefName") or ""
+        if patron.match(head) and head != branch:
+            anteriores.append({"number": int(pr["number"]), "url": pr.get("url") or "", "branch": head})
+    return sorted(anteriores, key=lambda p: p["number"])
+
+
+def cerrar_prs_reemplazados(cfg: Config, anteriores: list[dict], nuevo_pr: dict | None,
+                            issue_number: int, dry_run: bool) -> list[int]:
+    """Cierra los PRs anteriores del mismo issue SIN comentar (regla del equipo: sin comentarios).
+
+    `gh pr close` sin `--comment` no publica nada. No borramos la rama remota: cerrar alcanza
+    para liberar el lugar en el tope de PRs y deja el trabajo viejo disponible por si hace falta.
+    En dry-run solo contamos que habria cerrado."""
+    cerrados: list[int] = []
+    reemplazo = f"#{nuevo_pr['number']}" if nuevo_pr and nuevo_pr.get("number") else "el PR nuevo"
+    for pr in anteriores:
+        num = pr["number"]
+        if dry_run:
+            log(cfg, f"[dry-run] cerraria el PR #{num} ({pr['branch']}), reemplazado por {reemplazo} del issue #{issue_number}, sin comentario")
+            cerrados.append(num)
+            continue
+        if gh_ok(cfg, ["pr", "close", str(num), "-R", cfg.repo], f"cerrar el PR reemplazado #{num}"):
+            log(cfg, f"cerre el PR #{num} ({pr['branch']}): lo reemplaza {reemplazo} del issue #{issue_number} (sin comentario)")
+            cerrados.append(num)
+        else:
+            log(cfg, f"aviso: no pude cerrar el PR reemplazado #{num}; sigue abierto y cuenta para el tope")
+    return cerrados

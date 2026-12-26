@@ -246,80 +246,258 @@ GO_STANDARD_METHODS = {
 GO_EXPORTED_FUNC_RE = re.compile(
     r"^\s*func\s+(?:\([^)]*\)\s+)?([A-Z][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\("
 )
+# Cualquier funcion o metodo (exportado o no): sirve para saber DENTRO de que funcion esta cada uso.
+GO_ANY_FUNC_RE = re.compile(
+    r"^\s*func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*\("
+)
+GO_EXPORTED_TYPE_RE = re.compile(r"^type\s+([A-Z][A-Za-z0-9_]*)\b")
+GO_EXPORTED_VALUE_RE = re.compile(r"^(?:var|const)\s+([A-Z][A-Za-z0-9_]*)\b")
+GO_GROUP_ITEM_RE = re.compile(r"^\s+([A-Z][A-Za-z0-9_]*)\b")
+GO_GROUP_START_RE = re.compile(r"^(?:var|const|type)\s*\(\s*$")
+# Funciones que Go ejecuta solo: lo que usan cuenta como uso real aunque nadie las llame.
+GO_ENTRYPOINTS = {"init", "main"}
 
 
-def chequear_alcance_go(cfg: Config) -> list[dict]:
-    """Detecta funciones o metodos Go exportados nuevos en la rama sin llamadas fuera de `*_test.go`.
+def quitar_comentarios_go(texto: str) -> list[str]:
+    """Devuelve las lineas del archivo sin comentarios (// y /* */), respetando strings.
 
-    En el PR #284 Aider agrego `MusicEnabled` y `MusicTrackEnabled`, pero nadie los llamaba en
-    el juego: los tests pasaban y el CI estaba en verde, pero el issue no se cumplia. Si pasa eso,
-    mandamos el PR a borrador explicando que simbolos quedaron sin cablear."""
+    Por que: un simbolo mencionado solo en un comentario (por ejemplo `// TODO: usar MusicEnabled`)
+    no es un uso real. Los strings se conservan porque ahi puede haber llaves que confunden
+    el conteo de bloques, y porque un nombre dentro de un string tampoco deberia contar... pero
+    eso es raro en Go y preferimos no complicar el analizador."""
+    out: list[str] = []
+    en_bloque = False
+    for linea in texto.split("\n"):
+        res: list[str] = []
+        i = 0
+        comilla = ""
+        while i < len(linea):
+            c = linea[i]
+            if en_bloque:
+                if linea.startswith("*/", i):
+                    en_bloque = False
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if comilla:
+                res.append(c)
+                if c == "\\" and comilla != "`" and i + 1 < len(linea):
+                    res.append(linea[i + 1])
+                    i += 2
+                    continue
+                if c == comilla:
+                    comilla = ""
+                i += 1
+                continue
+            if linea.startswith("//", i):
+                break
+            if linea.startswith("/*", i):
+                en_bloque = True
+                i += 2
+                continue
+            if c in ('"', "'", '`'):
+                comilla = c
+            res.append(c)
+            i += 1
+        out.append("".join(res))
+    return out
+
+
+def _declaraciones_exportadas(lineas: list[str]) -> list[tuple[str, str]]:
+    """Simbolos exportados declarados en estas lineas: (nombre, tipo) con tipo func/type/var."""
+    encontrados: list[tuple[str, str]] = []
+    grupo = ""
+    for ln in lineas:
+        if GO_GROUP_START_RE.match(ln):
+            grupo = ln.split()[0]
+            continue
+        if grupo:
+            if ln.startswith(")"):
+                grupo = ""
+                continue
+            m = GO_GROUP_ITEM_RE.match(ln)
+            if m:
+                encontrados.append((m.group(1), "type" if grupo == "type" else "var"))
+            continue
+        m = GO_EXPORTED_FUNC_RE.match(ln)
+        if m:
+            encontrados.append((m.group(1), "func"))
+            continue
+        m = GO_EXPORTED_TYPE_RE.match(ln)
+        if m:
+            encontrados.append((m.group(1), "type"))
+            continue
+        m = GO_EXPORTED_VALUE_RE.match(ln)
+        if m:
+            encontrados.append((m.group(1), "var"))
+    return encontrados
+
+
+def simbolos_go_nuevos(cfg: Config) -> tuple[list[dict], set[tuple[str, str]]]:
+    """Busca en el diff de la rama los simbolos Go exportados nuevos (funciones, metodos, tipos, vars, consts).
+
+    Devuelve (exportados_nuevos, funciones_nuevas). `funciones_nuevas` incluye tambien las NO
+    exportadas, porque un helper nuevo sin uso tampoco cuenta como cableado."""
     diff_proc = git(cfg, "diff", "-U0", f"origin/{cfg.base_branch}...HEAD", "--", "*.go", check=False)
-    if not diff_proc.stdout:
-        return []
-    added_by_file: dict[str, list[str]] = {}
-    removed_by_file: dict[str, set[str]] = {}
-    cur_file = ""
-    for ln in diff_proc.stdout.splitlines():
-        if ln.startswith("+++ b/"):
-            cur_file = ln[6:].strip()
+    agregadas: dict[str, list[str]] = {}
+    quitadas: dict[str, list[str]] = {}
+    cur = ""
+    for ln in (diff_proc.stdout or "").splitlines():
+        if ln.startswith("+++ "):
+            cur = ln[6:].strip() if ln.startswith("+++ b/") else ""
             continue
-        if not cur_file or cur_file.endswith("_test.go"):
+        if not cur or cur.endswith("_test.go"):
             continue
-        if ln.startswith("+") and not ln.startswith("+++"):
-            m = GO_EXPORTED_FUNC_RE.match(ln[1:])
-            if m:
-                name = m.group(1)
-                if name not in GO_STANDARD_METHODS:
-                    added_by_file.setdefault(cur_file, [])
-                    if name not in added_by_file[cur_file]:
-                        added_by_file[cur_file].append(name)
+        if ln.startswith("+"):
+            agregadas.setdefault(cur, []).append(ln[1:])
         elif ln.startswith("-") and not ln.startswith("---"):
-            m = GO_EXPORTED_FUNC_RE.match(ln[1:])
-            if m:
-                removed_by_file.setdefault(cur_file, set()).add(m.group(1))
+            quitadas.setdefault(cur, []).append(ln[1:])
 
-    nuevos: list[tuple[str, str]] = []
-    for fpath, names in added_by_file.items():
-        removed = removed_by_file.get(fpath, set())
-        for name in names:
-            if name not in removed:
-                nuevos.append((name, fpath))
-    if not nuevos:
-        return []
+    nuevos: list[dict] = []
+    funciones_nuevas: set[tuple[str, str]] = set()
+    for fpath, lineas in agregadas.items():
+        antes = quitar_comentarios_go("\n".join(quitadas.get(fpath, [])))
+        nombres_antes = {n for n, _ in _declaraciones_exportadas(antes)}
+        funcs_antes = {m.group(1) for ln in antes for m in [GO_ANY_FUNC_RE.match(ln)] if m}
+        despues = quitar_comentarios_go("\n".join(lineas))
+        for ln in despues:
+            m = GO_ANY_FUNC_RE.match(ln)
+            if m and m.group(1) not in funcs_antes:
+                funciones_nuevas.add((fpath, m.group(1)))
+        vistos: set[str] = set()
+        for nombre, tipo in _declaraciones_exportadas(despues):
+            if nombre in nombres_antes or nombre in vistos:
+                continue
+            if tipo == "func" and nombre in GO_STANDARD_METHODS:
+                continue
+            vistos.add(nombre)
+            nuevos.append({"name": nombre, "file": fpath, "kind": tipo})
+    return nuevos, funciones_nuevas
 
-    # Recorremos todos los .go de produccion (no *_test.go) buscando al menos un uso fuera de su declaracion.
-    prod_files: list[str] = []
-    for root, dirs, files in os.walk(cfg.repo_dir):
+
+def _funciones_del_archivo(lineas: list[str]) -> list[tuple[int, int, str]]:
+    """Ubica cada funcion del archivo: (linea_inicio, linea_fin, nombre), contando llaves."""
+    funcs: list[tuple[int, int, str]] = []
+    i = 0
+    while i < len(lineas):
+        m = GO_ANY_FUNC_RE.match(lineas[i])
+        if not m:
+            i += 1
+            continue
+        profundidad = 0
+        abierto = False
+        j = i
+        while j < len(lineas):
+            profundidad += lineas[j].count("{") - lineas[j].count("}")
+            if "{" in lineas[j]:
+                abierto = True
+            if abierto and profundidad <= 0:
+                break
+            if not abierto and j > i and GO_ANY_FUNC_RE.match(lineas[j]):
+                break  # declaracion sin cuerpo (por ejemplo, en una interfaz)
+            j += 1
+        funcs.append((i, j, m.group(1)))
+        i = j + 1
+    return funcs
+
+
+def _archivos_go_produccion(repo_dir: str) -> list[str]:
+    out: list[str] = []
+    for root, dirs, files in os.walk(repo_dir):
         dirs[:] = [d for d in dirs if d not in (".git", "vendor", "node_modules")]
         for fn in files:
             if fn.endswith(".go") and not fn.endswith("_test.go"):
-                prod_files.append(os.path.join(root, fn))
+                out.append(os.path.relpath(os.path.join(root, fn), repo_dir))
+    return sorted(out)
 
-    sin_uso: list[dict] = []
-    for name, decl_file in nuevos:
-        word_re = re.compile(rf"\b{re.escape(name)}\b")
-        decl_re = re.compile(rf"^\s*func\s+(?:\([^)]*\)\s+)?{re.escape(name)}\s*(?:\[[^\]]*\])?\s*\(")
-        used = False
-        for full in prod_files:
-            try:
-                with open(full, encoding="utf-8", errors="ignore") as f:
-                    for raw_ln in f:
-                        code_ln = raw_ln.split("//", 1)[0]
-                        if not code_ln.strip() or decl_re.match(code_ln):
-                            continue
-                        if word_re.search(code_ln):
-                            used = True
-                            break
-            except OSError:
-                continue
-            if used:
-                break
-        if not used:
-            sin_uso.append({"name": name, "file": decl_file})
+
+def chequear_alcance_go(cfg: Config) -> list[dict]:
+    """Detecta simbolos Go exportados nuevos que el juego no usa fuera de `*_test.go`.
+
+    Caso real (PR #287, issue #195): Aider agrego `MusicEnabled` y `TracksForScene`, cada uno
+    como funcion de paquete + metodo, y los tests pasaban. `TracksForScene` no lo llamaba nadie,
+    pero `MusicEnabled` SI aparecia usado... dentro del cuerpo de `TracksForScene`. Un uso desde
+    otro simbolo nuevo que tampoco se usa no es cableado: es codigo muerto que se llama entre si.
+
+    Por eso armamos un grafo: cada uso de un simbolo nuevo queda anotado con la funcion donde
+    aparece. Un simbolo esta cableado si lo usa codigo que ya existia (o `init`/`main`, o una
+    variable de paquete), o si lo usa una funcion nueva que a su vez esta cableada. El resto
+    queda sin uso y se devuelve para mandarlo a Aider o dejar el PR en borrador."""
+    nuevos, funciones_nuevas = simbolos_go_nuevos(cfg)
+    if not nuevos:
+        return []
+
+    # 1. Leer todas las funciones de produccion y marcar cuales son nuevas en esta rama.
+    cuerpos: list[dict] = []   # cada funcion: archivo, nombre, lineas, nueva?
+    nivel_paquete: list[tuple[str, str]] = []  # (archivo, linea) fuera de funciones
+    for rel in _archivos_go_produccion(cfg.repo_dir):
+        try:
+            with open(os.path.join(cfg.repo_dir, rel), encoding="utf-8", errors="ignore") as f:
+                lineas = quitar_comentarios_go(f.read())
+        except OSError:
+            continue
+        rangos = _funciones_del_archivo(lineas)
+        dentro: set[int] = set()
+        for ini, fin, nombre in rangos:
+            dentro.update(range(ini, fin + 1))
+            cuerpos.append({
+                "file": rel, "name": nombre, "ini": ini,
+                "lineas": lineas[ini:fin + 1],
+                "nueva": (rel, nombre) in funciones_nuevas and nombre not in GO_ENTRYPOINTS,
+            })
+        for k, ln in enumerate(lineas):
+            if k not in dentro:
+                nivel_paquete.append((rel, ln))
+
+    def es_declaracion_propia(ln: str, nombre: str) -> bool:
+        """La linea declara `nombre` (no cuenta como uso)."""
+        m = GO_ANY_FUNC_RE.match(ln)
+        if m and m.group(1) == nombre:
+            return True
+        return any(n == nombre for n, _ in _declaraciones_exportadas([ln]))
+
+    # 2. Para cada simbolo nuevo, juntar desde donde se lo usa.
+    nombres_nuevos = {s["name"] for s in nuevos}
+    usos: dict[str, list[int | None]] = {n: [] for n in nombres_nuevos}  # None = codigo previo/paquete
+    for nombre in nombres_nuevos:
+        word_re = re.compile(rf"\b{re.escape(nombre)}\b")
+        for idx, fn in enumerate(cuerpos):
+            for k, ln in enumerate(fn["lineas"]):
+                if not word_re.search(ln):
+                    continue
+                if k == 0 and es_declaracion_propia(ln, nombre):
+                    # Sacar solo el nombre declarado: en `func A() { B() }` el uso de B si cuenta.
+                    resto = word_re.sub("", ln, count=1)
+                    if not word_re.search(resto):
+                        continue
+                usos[nombre].append(idx if fn["nueva"] else None)
+        for _, ln in nivel_paquete:
+            if word_re.search(ln) and not es_declaracion_propia(ln, nombre):
+                usos[nombre].append(None)
+
+    # 3. Propagar: un simbolo esta vivo si lo usa codigo previo o una funcion nueva viva.
+    #    Una funcion nueva esta viva si alguno de sus nombres (ella misma) esta vivo.
+    vivos: set[str] = set()
+    cambio = True
+    while cambio:
+        cambio = False
+        for nombre in nombres_nuevos - vivos:
+            for origen in usos[nombre]:
+                if origen is None:
+                    vivos.add(nombre)
+                    break
+                duenio = cuerpos[origen]["name"]
+                if duenio != nombre and duenio in vivos:
+                    vivos.add(nombre)
+                    break
+            if nombre in vivos:
+                cambio = True
+
+    sin_uso = [{"name": s["name"], "file": s["file"], "kind": s["kind"]} for s in nuevos if s["name"] not in vivos]
     if sin_uso:
         detalle = ", ".join(f"{x['name']} ({x['file']})" for x in sin_uso[:8])
-        log(cfg, f"alcance: encontre {len(sin_uso)} funcion(es)/metodo(s) exportados sin uso fuera de tests: {detalle}")
+        log(cfg, f"alcance: encontre {len(sin_uso)} simbolo(s) Go exportado(s) nuevo(s) sin uso real fuera de tests: {detalle}")
     return sin_uso
 
 

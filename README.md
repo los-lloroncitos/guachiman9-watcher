@@ -378,8 +378,22 @@ El archivo guarda además la rama, la cantidad de intentos y el estado (`in_prog
    bloques `--- FAIL: TestX` concretos, los paquetes fallidos, el resumen del issue y `--file` con los
    archivos del error y de la rama (hasta 2 veces; si un intento no cambia nada, corta y pasa a PR borrador).
 7. **Chequeos de calidad y reglas del equipo antes de publicar (plantilla oficial del repo):**
-   - **Alcance Go:** si el branch agrega una función o método Go exportado sin llamadas fuera de `*_test.go`,
-     el PR queda en borrador indicando qué símbolos quedaron sin cablear.
+   - **Alcance Go:** antes de publicar, el agente busca símbolos Go exportados nuevos (funciones, métodos,
+     tipos, variables y constantes) que el juego no usa de verdad fuera de `*_test.go`. Un uso desde otro
+     símbolo nuevo que tampoco se usa **no** cuenta como cableado (así se escapó `MusicEnabled` en el PR #287:
+     solo lo llamaba `TracksForScene`, que tampoco se usaba), y tampoco cuentan los tests ni los comentarios.
+     Si encuentra alguno, le pide a Aider **un arreglo de cableado** nombrando los símbolos y los puntos de
+     cableado del área. Si siguen sin uso, el PR queda en borrador listándolos.
+   - **gofmt final:** justo antes del commit final y del PR corre `gofmt -w` sobre los `.go` tocados y
+     comprueba que `gofmt -l` quede limpio; si no, el PR queda en borrador con el motivo.
+   - **Markdown sin reformateos:** en los `.md` tocados, las líneas que solo cambiaron de formato (fin de
+     línea CRLF/LF, espacios, relleno de tablas, viñetas o cortes de línea) se restauran desde `main`, así el
+     diff muestra solo cambios reales de contenido. Si queda algún reformateo que no se pudo restaurar, el PR
+     queda en borrador con el motivo.
+   - **PRs reemplazados:** si el agente abre un PR para un issue que ya tiene otro PR abierto suyo desde otra
+     rama `agente/<n>-*` (como #284, reemplazado por #287 en el issue #195), cierra el anterior **sin
+     comentarios** para que no cuente en el tope de 5 PRs, y escribe «Reemplaza a #284» en el cuerpo del PR
+     nuevo y en el reporte de la corrida. En `--dry-run` solo lo informa.
    - **Cambios visuales:** si toca `cmd/client/screens/`, shaders, render o assets visuales, queda en borrador
      con la instrucción para subir capturas vía `scripts/pr-shots.sh`.
    - **Decisiones reservadas a Samuel:** si el issue dice «lo decide Samuel» / «a definir», se le pide a Aider
@@ -455,7 +469,7 @@ La ruta exacta también aparece en el resumen final que imprime el contenedor. C
 - **Encabezado:** número y título del issue, modo (`real` / `dry-run`), duración total, rama, link del PR (si quedó en borrador, el motivo exacto) y estado final.
 - **Línea de tiempo de etapas:** tabla con inicio, duración y resultado de cada etapa (`reclamar`, `preparar_rama`, `implementar`/`aplicar_decisiones`, `verificar`, `publicar`, `rescate`).
 - **Llamadas al LLM / Aider:** etapa, modelo usado, duración y tokens/costo parseados del log de Aider (`n/d` si el proveedor no los informa).
-- **Archivos tocados**, **Verificación** (cada check OK/FALLO, tests *flaky*, fallos conocidos de entorno y alcance Go), **Acciones de post-proceso** (`gofmt`, espacios finales, CRLF/LF, rutas saneadas), **Decisiones de Samuel aplicadas** y **enlaces a los logs crudos** (`data/agent/logs/`).
+- **Archivos tocados**, **Verificación** (cada check OK/FALLO, tests *flaky*, fallos conocidos de entorno y alcance Go), **Acciones de post-proceso** (`gofmt`, espacios finales, CRLF/LF, rutas saneadas, Markdown restaurado y arreglo de cableado), **PRs reemplazados** (si cerró PRs anteriores del mismo issue), **Decisiones de Samuel aplicadas** y **enlaces a los logs crudos** (`data/agent/logs/`).
 
 
 ### Ver las runs en Phoenix

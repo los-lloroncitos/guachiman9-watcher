@@ -283,6 +283,53 @@ def etapa_verificar(run: Run) -> None:
     )
 
 
+
+def cablear_simbolos_sueltos(run: Run) -> list[dict]:
+    """Si hay simbolos Go exportados nuevos sin uso real, le pide a Aider cablearlos (un arreglo).
+
+    Por que antes de publicar: en el PR #287 quedaron `TracksForScene` y `MusicEnabled` sin usar
+    fuera de tests. Mandarlo a borrador avisa, pero no lo arregla. Primero intentamos que Aider
+    los conecte al juego, nombrando los simbolos y los puntos de cableado; si siguen sueltos,
+    el chequeo de publicacion deja el PR en borrador y los lista. Devuelve lo que sigue sin uso."""
+    cfg = run.cfg
+    git_ops.asegurar_en_rama(cfg, run.branch)
+    sueltos = verificacion.chequear_alcance_go(cfg)
+    if not sueltos:
+        return []
+    if run.failure is not None:
+        log(cfg, "alcance: la verificacion fallo, no pido cableado hasta que el codigo pase")
+        return sueltos
+    if run.deadline.remaining() <= 60:
+        log(cfg, "alcance: queda poco tiempo del issue; no pido cableado a Aider y sigo a publicar")
+        return sueltos
+    nombres = ", ".join(x["name"] for x in sueltos)
+    log(cfg, f"alcance: simbolos sin cablear ({nombres}); le pido a Aider que los conecte al juego (arreglo de cableado)")
+    fix_files = verificacion.archivos_para_fix(cfg, "")
+    for x in sueltos:
+        if x["file"] not in fix_files:
+            fix_files.append(x["file"])
+    msg = prompts.build_wiring_prompt(cfg, run.issue, sueltos, fix_files, decisions=run.decisions)
+    try:
+        aider.implementar(cfg, run.issue, msg, run.deadline, "cableado", files=fix_files, report=run.report)
+    except AgentError as e:
+        log(cfg, f"el arreglo de cableado fallo: {e.reason}")
+    postproceso.postprocesar_cambios_aider(cfg, report=run.report)
+    if not guardar_wip(run, f"wip: cableado de simbolos del agente local en #{run.n}\n\nRefs #{run.n}."):
+        log(cfg, "el arreglo de cableado no modifico ningun archivo")
+        run.report.registrar_postproceso(f"cableado: Aider no cambio nada para {nombres}")
+        return sueltos
+    ok, out = verificacion.verificar(cfg, run.deadline)
+    if not ok:
+        paso = verificacion.paso_fallido_de_salida(out)
+        run.failure = {"reason": f"fallo '{paso}' despues del arreglo de cableado", "failed_step": paso, "log_text": out}
+        run.cp["tests_ok"] = False
+    sueltos = verificacion.chequear_alcance_go(cfg)
+    run.report.registrar_postproceso(
+        "cableado: pedi a Aider conectar " + nombres + ("; siguen sin uso: " + ", ".join(x["name"] for x in sueltos) if sueltos else "; quedaron cableados")
+    )
+    return sueltos
+
+
 @trazas.etapa_trazada('publicar')
 def etapa_publicar(run: Run) -> None:
     """Sanea, chequea alcance/formato/capturas/decisiones, hace push final y abre/actualiza el PR."""
@@ -297,6 +344,14 @@ def etapa_publicar(run: Run) -> None:
         run.report.registrar_etapa("publicar", inicio, time.monotonic() - t0, "sin cambios")
         return
 
+    cablear_simbolos_sueltos(run)
+    # Ultimo paso antes del commit y el PR: gofmt -w y comprobar que gofmt -l quede limpio.
+    gofmt_problems = postproceso.verificar_gofmt_final(cfg, report=run.report)
+    git_ops.commit_cambios(cfg, run.branch, f"wip: formato final del agente local en #{n}\n\nRefs #{n}.")
+    # El post-proceso final (incluye la limpieza de Markdown) corre dentro del commit: releemos sus avisos.
+    format_warnings = postproceso.postprocesar_cambios_aider(cfg, report=run.report)
+    git_ops.commit_cambios(cfg, run.branch, f"wip: limpieza final del agente local en #{n}\n\nRefs #{n}.")
+
     touched = verificacion.archivos_modificados_en_rama(cfg)
     unused_exports = verificacion.chequear_alcance_go(cfg)
     visual_files = verificacion.es_cambio_visual(touched)
@@ -307,6 +362,8 @@ def etapa_publicar(run: Run) -> None:
         detalle = ", ".join(f"`{x['name']}` ({x['file']})" for x in unused_exports[:6])
         draft_reasons.append(f"alcance incompleto: funciones/metodos exportados nuevos sin llamadas fuera de tests: {detalle}")
     for w in format_warnings:
+        draft_reasons.append(f"formato: {w}")
+    for w in gofmt_problems:
         draft_reasons.append(f"formato: {w}")
     if visual_files:
         draft_reasons.append(
@@ -321,7 +378,16 @@ def etapa_publicar(run: Run) -> None:
     run.report.open_decisions = open_decisions
     run.report.draft_reasons = draft_reasons
 
+    # PRs viejos del agente para este mismo issue (otra rama agente/<n>-*): se cierran sin comentario.
+    try:
+        anteriores = github.buscar_prs_anteriores_del_issue(cfg, n, run.branch)
+    except Exception as e:
+        log(cfg, f"aviso: no pude buscar PRs anteriores del issue #{n}: {redact(str(e))[:160]}")
+        anteriores = []
+    reemplazados = [p["number"] for p in anteriores]
+
     pr_meta = {
+        "replaced_prs": reemplazados,
         "draft_reasons": draft_reasons,
         "flaky_tests": run.flaky_tests,
         "env_failures": run.env_failures,
@@ -332,15 +398,21 @@ def etapa_publicar(run: Run) -> None:
         "touched_files": touched,
     }
     draft = (run.failure is not None) or bool(draft_reasons)
-    hard_fail = (run.failure is not None) or bool(unused_exports) or bool(format_warnings)
+    hard_fail = (run.failure is not None) or bool(unused_exports) or bool(format_warnings) or bool(gofmt_problems)
     motivo_borrador = (
         run.failure["reason"] if run.failure
         else ("; ".join(draft_reasons) if draft_reasons else "trabajo incompleto")
     )
 
+    if reemplazados:
+        run.report.replaced_prs = reemplazados
+        log(cfg, f"el issue #{n} tiene PR(s) anterior(es) del agente: " + ", ".join(f"#{p}" for p in reemplazados))
+
     if run.dry_run:
         github.abrir_o_actualizar_pr(cfg, run.issue, run.branch, cp_summary(run), dry_run=True, draft=draft,
                                      failure=run.failure, pr_meta=pr_meta)
+        if anteriores:
+            github.cerrar_prs_reemplazados(cfg, anteriores, None, n, dry_run=True)
         run.result = "dry_run"
         run.would = (f"hubiera hecho push de {run.branch} y "
                      + ("abierto (o actualizado) un PR en BORRADOR porque: " + motivo_borrador
@@ -355,6 +427,9 @@ def etapa_publicar(run: Run) -> None:
                                       failure=run.failure, pr_meta=pr_meta)
     run.pr = pr
     run.report.pr = pr
+    if anteriores and pr:
+        cerrados = github.cerrar_prs_reemplazados(cfg, anteriores, pr, n, dry_run=False)
+        run.report.replaced_prs = cerrados
     run.mark("pr_opened", pr=pr)
     if draft:
         add_labels = [LABEL_FAIL, LABEL_PR] if hard_fail else [LABEL_PR]

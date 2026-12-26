@@ -53,6 +53,7 @@ class RunReport:
         self.postprocess_actions: list[str] = []
         self.raw_logs: list[str] = []
         self.trace_url: str = ''   # link a la traza en Phoenix (solo si las trazas estan activas)
+        self.replaced_prs: list[int] = []   # PRs anteriores del mismo issue que este PR reemplaza
 
     def registrar_etapa_inicio(self, etapa: str) -> None:
         """Marca el comienzo de una etapa. Hoy solo abre el span de la etapa en Phoenix (si hay trazas).
@@ -184,6 +185,12 @@ def renderizar_reporte_md(cfg: Config, report: RunReport) -> str:
         lines += [f"- {a}" for a in report.postprocess_actions]
     else:
         lines.append("_Sin correcciones automáticas de post-proceso._")
+
+    if report.replaced_prs:
+        lines += ["", "## PRs reemplazados", "",
+                  "Reemplaza a " + ", ".join(f"#{p}" for p in report.replaced_prs)
+                  + (" (en dry-run no se cerro ninguno)." if report.mode == "dry-run"
+                     else ": PRs anteriores del agente para el mismo issue, cerrados sin comentarios.")]
 
     lines += ["", "## Decisiones de Samuel aplicadas", ""]
     if report.decisions_applied:

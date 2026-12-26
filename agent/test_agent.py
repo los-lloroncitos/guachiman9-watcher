@@ -1305,5 +1305,223 @@ class TestTrazasPhoenix(Base):
         self.assertIn("corrida issue #206", names)
         self.assertEqual(agent.trazas._RUN["span"], None)
 
+
+class TestFeedbackTitoRonda3(Base):
+    """Ronda 3 de feedback de Tito: PRs reemplazados, cableado (#287), gofmt final y Markdown."""
+
+    def _repo(self, archivos_base: dict):
+        _, repo = self._init_git_repo_with_origin()
+        for rel, contenido in archivos_base.items():
+            full = os.path.join(repo, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            modo = "wb" if isinstance(contenido, bytes) else "w"
+            with open(full, modo, **({} if modo == "wb" else {"encoding": "utf-8"})) as f:
+                f.write(contenido)
+        subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", repo, "commit", "-qm", "init"], check=True)
+        subprocess.run(["git", "-C", repo, "push", "-q", "origin", "main"], check=True)
+        subprocess.run(["git", "-C", repo, "checkout", "-qb", "agente/195-flags"], check=True)
+        return repo
+
+    def _escribir_y_commitear(self, repo, archivos: dict):
+        for rel, contenido in archivos.items():
+            full = os.path.join(repo, rel)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            modo = "wb" if isinstance(contenido, bytes) else "w"
+            with open(full, modo, **({} if modo == "wb" else {"encoding": "utf-8"})) as f:
+                f.write(contenido)
+        subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+        subprocess.run(["git", "-C", repo, "commit", "-qm", "wip"], check=True)
+
+    def _init_git_repo_with_origin(self):
+        """Crea un repo git real con origin/main para probar diffs, CRLF y saneamiento."""
+        origin = os.path.join(self.tmp.name, "origin.git")
+        repo = self.cfg.repo_dir
+        os.makedirs(repo, exist_ok=True)
+        subprocess.run(["git", "init", "--bare", origin], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "init", "-b", "main", repo], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", repo, "config", "user.name", "test"], check=True)
+        subprocess.run(["git", "-C", repo, "config", "user.email", "t@t"], check=True)
+        subprocess.run(["git", "-C", repo, "remote", "add", "origin", origin], check=True)
+        return origin, repo
+
+    # ---- 2. cableado
+    def test_alcance_reproduce_caso_287_musicenabled_usado_solo_por_simbolo_nuevo(self):
+        self.runp.stop()
+        try:
+            repo = self._repo({"cmd/client/audio/music.go": "package audio\n\nfunc initMusic() {}\n",
+                               "pkg/game/featureflags/featureflags.go":
+                               "package featureflags\n\ntype Config struct{}\n\nvar active Config\n\n"
+                               "func Enabled(id string) bool { return true }\n"})
+            # Reproduce #287: funcion de paquete + metodo nuevos; TracksForScene llama a MusicEnabled.
+            self._escribir_y_commitear(repo, {
+                "pkg/game/featureflags/featureflags.go":
+                    "package featureflags\n\ntype Config struct{}\n\nvar active Config\n\n"
+                    "func Enabled(id string) bool { return true }\n\n"
+                    "func MusicEnabled() bool { return active.MusicEnabled() }\n\n"
+                    "func TracksForScene(scene string) []string { return active.TracksForScene(scene) }\n\n"
+                    "func (c Config) MusicEnabled() bool { return true }\n\n"
+                    "func (c Config) TracksForScene(scene string) []string {\n"
+                    "\tif !c.MusicEnabled() {\n\t\treturn nil\n\t}\n\treturn nil\n}\n",
+                "pkg/game/featureflags/featureflags_test.go":
+                    "package featureflags\nimport \"testing\"\nfunc TestM(t *testing.T) { _ = MusicEnabled(); _ = TracksForScene(\"menu\") }\n",
+            })
+            names = sorted(u["name"] for u in agent.chequear_alcance_go(self.cfg))
+            self.assertEqual(names, ["MusicEnabled", "TracksForScene"])
+
+            # Despues de cablear MusicEnabled en cmd/client/audio, solo queda TracksForScene (estado final de #287).
+            self._escribir_y_commitear(repo, {"cmd/client/audio/music.go":
+                "package audio\n\nimport \"x/pkg/game/featureflags\"\n\n"
+                "func initMusic() {\n\tif !featureflags.MusicEnabled() {\n\t\treturn\n\t}\n}\n"})
+            names = [u["name"] for u in agent.chequear_alcance_go(self.cfg)]
+            self.assertEqual(names, ["TracksForScene"])
+
+            # Si el juego usa TracksForScene, ya no queda nada suelto.
+            self._escribir_y_commitear(repo, {"cmd/client/audio/music.go":
+                "package audio\n\nimport \"x/pkg/game/featureflags\"\n\n"
+                "func initMusic() {\n\tif !featureflags.MusicEnabled() {\n\t\treturn\n\t}\n"
+                "\t_ = featureflags.TracksForScene(\"menu\")\n}\n"})
+            self.assertEqual(agent.chequear_alcance_go(self.cfg), [])
+        finally:
+            self.runp.start()
+
+    def test_alcance_detecta_tipos_y_variables_exportadas_nuevas_sin_uso(self):
+        self.runp.stop()
+        try:
+            repo = self._repo({"pkg/a/a.go": "package a\n\nfunc Existing() {}\n"})
+            self._escribir_y_commitear(repo, {"pkg/a/a.go":
+                "package a\n\nfunc Existing() {}\n\ntype MusicState struct{}\n\nconst DefaultMusic = false\n"})
+            names = sorted(u["name"] for u in agent.chequear_alcance_go(self.cfg))
+            self.assertEqual(names, ["DefaultMusic", "MusicState"])
+        finally:
+            self.runp.start()
+
+    def test_cableado_vuelve_a_aider_y_si_sigue_suelto_va_a_borrador(self):
+        self.world.issues = [issue(195, ["agente", "audio"], title="enhancement(audio): flags musica")]
+        suelto = [{"name": "TracksForScene", "file": "pkg/game/featureflags/featureflags.go", "kind": "func"}]
+        with mock.patch.object(agent.verificacion, "chequear_alcance_go", return_value=suelto):
+            agent.run_cycle(self.cfg)
+        prompts_cableado = [c for c in self.world.calls if c[0] == "aider"]
+        self.assertGreaterEqual(len(prompts_cableado), 2)  # implementacion + arreglo de cableado
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--draft", creates[0])
+        body = creates[0][creates[0].index("--body") + 1]
+        self.assertIn("TracksForScene", body)
+
+    def test_prompt_de_cableado_nombra_simbolos_y_pistas(self):
+        it = issue(195, ["audio"], title="enhancement(audio): feature flags para la música")
+        msg = agent.prompts.build_wiring_prompt(self.cfg, it, [{"name": "TracksForScene", "file": "pkg/f.go"}], [])
+        self.assertIn("TracksForScene", msg)
+        self.assertIn("cmd/client/audio", msg)
+
+    # ---- 1. PRs reemplazados
+    def test_pr_nuevo_cierra_pr_anterior_del_mismo_issue_sin_comentar(self):
+        self.world.issues = [issue(195, ["agente", "audio"], title="enhancement(audio): feature flags para la música")]
+        self.world.open_prs = [
+            {"number": 284, "url": "u284", "headRefName": "agente/195-enhancement-audio-feature-flags-para-la", "isDraft": True},
+            {"number": 290, "url": "u290", "headRefName": "roger/charco-ajustes"},
+            {"number": 285, "url": "u285", "headRefName": "agente/203-aviso"},
+        ]
+        agent.run_cycle(self.cfg, only=195, restart=True)
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        body = creates[0][creates[0].index("--body") + 1]
+        self.assertIn("Reemplaza a #284", body)
+        self.assertNotIn("#290", body)
+        self.assertNotIn("#285", body)
+        closes = self.world.gh_calls("pr", "close")
+        self.assertEqual([c[3] for c in closes], ["284"])
+        self.assertNotIn("--comment", closes[0])
+        self.assertEqual(self.world.gh_calls("pr", "comment"), [])
+        self.assertEqual(self.world.gh_calls("issue", "comment"), [])
+        runs = os.path.join(self.cfg.runs_dir)
+        textos = [open(os.path.join(runs, f), encoding="utf-8").read() for f in os.listdir(runs)]
+        self.assertTrue(any("Reemplaza a #284" in t for t in textos))
+
+    def test_dry_run_no_cierra_prs_anteriores(self):
+        self.world.issues = [issue(195, ["agente", "audio"], title="enhancement(audio): flags")]
+        self.world.open_prs = [{"number": 284, "headRefName": "agente/195-viejo", "isDraft": True}]
+        agent.run_cycle(self.cfg, only=195, restart=True, dry_run=True)
+        self.assertEqual(self.world.gh_calls("pr", "close"), [])
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+
+    # ---- 3. gofmt final
+    def test_gofmt_final_sucio_manda_a_borrador(self):
+        self.world.porcelain_override = " M pkg/x.go\n"
+        os.makedirs(os.path.join(self.cfg.repo_dir, "pkg"), exist_ok=True)
+        with open(os.path.join(self.cfg.repo_dir, "pkg/m.go"), "w", encoding="utf-8") as f:
+            f.write("package pkg\n")
+        self.world.porcelain_override = " M pkg/m.go\n"
+        orig = self.world.__call__
+
+        def sucio(cmd, cwd=None, timeout=600, extra_env=None):
+            if cmd[0] == "gofmt" and "-l" in cmd:
+                self.world.calls.append(list(cmd))
+                return cp(cmd, 0, "pkg/m.go\n")
+            return orig(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        with mock.patch.object(agent.config, "run", side_effect=sucio):
+            problemas = agent.postproceso.verificar_gofmt_final(self.cfg)
+        self.assertEqual(len(problemas), 1)
+        self.assertIn("pkg/m.go", problemas[0])
+
+    def test_publicar_con_gofmt_sucio_abre_borrador(self):
+        self.world.issues = [issue(203, ["agente"])]
+        self.world.porcelain_override = " M pkg/x.go\n"
+        os.makedirs(os.path.join(self.cfg.repo_dir, "pkg"), exist_ok=True)
+        with open(os.path.join(self.cfg.repo_dir, "pkg/x.go"), "w", encoding="utf-8") as f:
+            f.write("package pkg\n")
+        orig = self.world.__call__
+
+        def sucio(cmd, cwd=None, timeout=600, extra_env=None):
+            if cmd[0] == "gofmt" and "-l" in cmd:
+                self.world.calls.append(list(cmd))
+                return cp(cmd, 0, "pkg/x.go\n")
+            return orig(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        with mock.patch.object(agent.config, "run", side_effect=sucio):
+            agent.run_cycle(self.cfg)
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--draft", creates[0])
+        self.assertIn("gofmt", creates[0][creates[0].index("--body") + 1])
+
+    # ---- 4. Markdown
+    def test_markdown_restaura_crlf_y_espacios_como_en_287(self):
+        base = b"Titulo\r\n\n## Aviso\n\nlinea uno\nlinea dos  \r\n\r\nfin\r\n"
+        actual = b"Titulo\r\n\n## Aviso\r\n\r\nlinea uno\r\nlinea dos\r\n\r\n### Musica\r\n\r\nnuevo\r\n\r\nfin\r\n"
+        out = agent.postproceso.restaurar_markdown_cosmetico(base, actual)
+        self.assertEqual(out, b"Titulo\r\n\n## Aviso\n\nlinea uno\nlinea dos  \r\n\r\n### Musica\r\n\r\nnuevo\r\n\r\nfin\r\n")
+        self.assertFalse(agent.postproceso.quedan_cambios_cosmeticos_md(base, out))
+
+    def test_markdown_tablas_vinetas_y_cortes_de_linea(self):
+        base = b"| Flag | Default |\n|---|---|\n| a | b |\n\n- uno\n- dos\n\nParrafo largo que\nsigue aca.\n"
+        actual = b"|Flag|Default|\n| --- | --- |\n| a |  b |\n\n* uno\n+ dos\n\nParrafo largo que sigue aca.\n\nNuevo.\n"
+        out = agent.postproceso.restaurar_markdown_cosmetico(base, actual)
+        self.assertEqual(out, base + b"\nNuevo.\n")
+
+    def test_markdown_conserva_cambios_reales(self):
+        base = b"uno\n dos\ntres\n"
+        actual = b"uno\ndos\ntres cambiado\ncuatro\n"
+        out = agent.postproceso.restaurar_markdown_cosmetico(base, actual)
+        self.assertIn(b"tres cambiado", out)
+        self.assertIn(b"cuatro", out)
+        self.assertNotIn(b"tres\n", out.replace(b"tres cambiado", b""))
+
+    def test_markdown_en_repo_real_deja_solo_cambios_reales(self):
+        self.runp.stop()
+        try:
+            repo = self._repo({"README.md": b"# Juego\r\n\r\n## Aviso\n\ntexto\n\r\nfin\r\n"})
+            self._escribir_y_commitear(repo, {"README.md": b"# Juego\r\n\r\n## Aviso\r\n\r\ntexto\r\n\r\n## Nuevo\r\n\r\nfin\r\n"})
+            corregidos, avisos = agent.postproceso.limpiar_reformateo_markdown(self.cfg)
+            self.assertEqual(corregidos, ["README.md"])
+            self.assertEqual(avisos, [])
+            with open(os.path.join(repo, "README.md"), "rb") as f:
+                self.assertEqual(f.read(), b"# Juego\r\n\r\n## Aviso\n\ntexto\n\r\n## Nuevo\r\n\r\nfin\r\n")
+        finally:
+            self.runp.start()
+
+
 if __name__ == "__main__":
     unittest.main()
