@@ -146,7 +146,7 @@ class Base(unittest.TestCase):
         self.envp.start()
         self.cfg = agent.Config()
         self.world = FakeWorld()
-        self.runp = mock.patch.object(agent, "run", self.world)
+        self.runp = mock.patch.object(agent.config, "run", self.world)
         self.runp.start()
 
     def tearDown(self):
@@ -493,7 +493,7 @@ class TestFallas(Base):
 
         def verificar_timeout(cfg, deadline):
             raise agent.AgentError("se agoto el tiempo maximo por issue")
-        with mock.patch.object(agent, "verificar", verificar_timeout):
+        with mock.patch.object(agent.verificacion, "verificar", verificar_timeout):
             agent.run_cycle(self.cfg)
         creates = original.gh_calls("pr", "create")
         self.assertEqual(len(creates), 1)
@@ -505,7 +505,7 @@ class TestFallas(Base):
 
         def verificar_corte(cfg, deadline):
             raise agent.Interrupted(15)
-        with mock.patch.object(agent, "verificar", verificar_corte):
+        with mock.patch.object(agent.verificacion, "verificar", verificar_corte):
             agent.run_cycle(self.cfg)
         creates = self.world.gh_calls("pr", "create")
         self.assertEqual(len(creates), 1)
@@ -968,8 +968,8 @@ class TestRevisionTito(Base):
 
     def test_etapa_publicar_manda_a_borrador_por_alcance_visual_o_decision(self):
         self.world.issues = [issue(195, ["agente"], title="enhancement(audio): flags musica")]
-        with mock.patch.object(agent, "chequear_alcance_go", return_value=[{"name": "MusicEnabled", "file": "pkg/audio/m.go"}]), \
-             mock.patch.object(agent, "es_cambio_visual", return_value=["cmd/client/screens/hud.go"]):
+        with mock.patch.object(agent.verificacion, "chequear_alcance_go", return_value=[{"name": "MusicEnabled", "file": "pkg/audio/m.go"}]), \
+             mock.patch.object(agent.verificacion, "es_cambio_visual", return_value=["cmd/client/screens/hud.go"]):
             agent.run_cycle(self.cfg)
         creates = self.world.gh_calls("pr", "create")
         self.assertEqual(len(creates), 1)
@@ -1017,7 +1017,7 @@ class TestRevisionTitoR3(Base):
                 return cp(cmd, 1, "--- FAIL: TestHeadlessDemoFinishes (0.10s)\n    exit status 3\nFAIL\tgithub.com/SamuelCarmona83/guachiman9/cmd/client/screens\t0.2s")
             return orig_call(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
 
-        with mock.patch.object(agent, "run", side_effect=custom_call):
+        with mock.patch.object(agent.config, "run", side_effect=custom_call):
             agent.run_cycle(self.cfg)
         creates = self.world.gh_calls("pr", "create")
         self.assertEqual(len(creates), 1)
@@ -1054,7 +1054,7 @@ class TestRevisionTitoR3(Base):
                 return cp(cmd, 0, "pkg/audio/m.go\n")
             return orig_call(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
 
-        with mock.patch.object(agent, "run", side_effect=fail_gofmt):
+        with mock.patch.object(agent.config, "run", side_effect=fail_gofmt):
             ok, out = agent.verificar(self.cfg, agent.Deadline(5))
         self.assertFalse(ok)
         self.assertIn("gofmt -l", out)
@@ -1113,6 +1113,66 @@ class TestRevisionTitoR3(Base):
         readies = self.world.gh_calls("pr", "ready")
         self.assertEqual(len(readies), 1)
         self.assertNotIn("--undo", readies[0])
+
+
+class TestReportePorRun(Base):
+    """Tests para el reporte Markdown por corrida en data/agent/runs/."""
+
+    def test_parsear_tokens_aider(self):
+        out = "Aider v0.86.2\nTokens: 12k sent, 1.5k received. Cost: $0.02 message, $0.05 session.\nListo."
+        self.assertEqual(agent.parsear_tokens_aider(out), "12k sent, 1.5k received. Cost: $0.02 message, $0.05 session.")
+        self.assertEqual(agent.parsear_tokens_aider("Salida sin tokens"), "n/d")
+
+    def test_corrida_real_escribe_reporte_completo_y_lo_loguea(self):
+        self.world.issues = [issue(195, ["agente", "audio"], title="enhancement(audio): flags musica")]
+        logs = []
+        orig_log = agent.config.log
+        def capture_log(cfg, msg):
+            logs.append(msg)
+            orig_log(cfg, msg)
+
+        with mock.patch.object(agent.etapas, "log", side_effect=capture_log):
+            agent.run_cycle(self.cfg, only=195, decisions=["audio.music apagada por defecto"])
+
+        runs_dir = self.cfg.runs_dir
+        self.assertTrue(os.path.isdir(runs_dir))
+        files = [f for f in os.listdir(runs_dir) if f.startswith("issue-195-") and f.endswith(".md")]
+        self.assertEqual(len(files), 1)
+        report_path = os.path.join(runs_dir, files[0])
+        with open(report_path, encoding="utf-8") as f:
+            md = f.read()
+        for sec in ("# Reporte de corrida — Issue #195", "## Línea de tiempo de etapas",
+                    "## Llamadas al LLM / Aider", "## Archivos tocados", "## Verificación",
+                    "## Acciones de post-proceso", "## Decisiones de Samuel aplicadas", "## Logs crudos"):
+            self.assertIn(sec, md)
+        self.assertIn("audio.music apagada por defecto", md)
+        self.assertIn("openai/test-model", md)
+        self.assertIn("1k", md)  # tokens del FakeWorld ("Tokens: 1k")
+        self.assertIn("https://github.com/los-lloroncitos/guachiman9/pull/300", md)
+        self.assertTrue(any(report_path in m for m in logs), "el resumen final debe loguear la ruta del reporte")
+
+    def test_dry_run_tambien_escribe_reporte(self):
+        self.world.issues = [issue(203, ["agente"])]
+        agent.run_cycle(self.cfg, dry_run=True)
+        files = [f for f in os.listdir(self.cfg.runs_dir) if f.startswith("issue-203-") and f.endswith(".md")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(self.cfg.runs_dir, files[0]), encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("`dry-run`", md)
+        self.assertIn("ninguno (dry-run)", md)
+
+    def test_interrumpido_escribe_reporte_en_rescate(self):
+        self.world.issues = [issue(10, ["agente"])]
+        def verificar_corte(cfg, deadline):
+            raise agent.Interrupted("recibi SIGTERM")
+        with mock.patch.object(agent.verificacion, "verificar", verificar_corte):
+            agent.run_cycle(self.cfg)
+        files = [f for f in os.listdir(self.cfg.runs_dir) if f.startswith("issue-10-") and f.endswith(".md")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(self.cfg.runs_dir, files[0]), encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("rescate", md)
+        self.assertIn("SIGTERM", md)
 
 if __name__ == "__main__":
     unittest.main()

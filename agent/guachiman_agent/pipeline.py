@@ -1,0 +1,129 @@
+"""Receta principal del agente: lee de arriba abajo cómo se procesa un issue y un ciclo.
+
+Este archivo existe para que cualquiera (por ejemplo, alumnos de AI Engineering) pueda
+entender el flujo completo sin bucear en 2.500 líneas: cada paso delega en `etapas.py`."""
+from __future__ import annotations
+
+from . import checkpoints, config, etapas, git_ops, github, prompts
+from .checkpoints import Interrupted
+from .config import AgentError, Config, LABEL_DOING, LABEL_FAIL, SafetyError, log, now_local, redact, tail
+
+
+def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart: bool = False,
+                   decisions: list[str] | None = None) -> bool:
+    """Recorre las etapas de un issue en orden usando checkpoints. Devuelve True si terminó con PR."""
+    n = int(issue["number"])
+    decs = prompts.cargar_decisiones_samuel(cfg, n, decisions)
+    continue_branch = (issue.get("_continue_branch") or "") if not restart else ""
+
+    # 1. Cargar o iniciar checkpoint (retomar ahorra tokens; --restart arranca de cero).
+    if restart:
+        checkpoints.discard_checkpoint(cfg, n, dry_run)
+    cp = checkpoints.load_checkpoint(cfg, n, dry_run)
+    resume = (checkpoints.es_retomable(cfg, n, dry_run) or bool(continue_branch)) and not restart
+    if not resume or not cp:
+        cp = checkpoints.new_checkpoint(cfg, issue)
+    if continue_branch:
+        cp["branch"] = continue_branch
+    cp["attempts"] = int(cp.get("attempts", 0)) + 1
+    cp["status"] = "in_progress"
+    checkpoints.save_checkpoint(cfg, cp, dry_run)
+
+    if continue_branch:
+        log(cfg, f"continuo el PR existente del issue #{n} en rama '{continue_branch}' con decisiones de Samuel (intento {cp['attempts']})")
+    elif resume:
+        log(cfg, f"retomo el issue #{n} desde la etapa '{checkpoints.ultima_etapa(cp)}' (intento {cp['attempts']})")
+
+    # 2. Ejecutar las etapas en orden: reclamar -> rama -> implementar/decisiones -> verificar -> publicar.
+    run = etapas.Run(cfg, issue, state, cp, dry_run, resume, decisions=decs)
+    try:
+        etapas.etapa_reclamar(run, restart=restart, continue_branch=continue_branch)
+        etapas.etapa_preparar_rama(run, continue_branch=continue_branch)
+
+        hubo_cambios = (
+            etapas.etapa_aplicar_decisiones(run)
+            if continue_branch else
+            etapas.etapa_implementar(run)
+        )
+        if not hubo_cambios:
+            etapas.sin_cambios(run, "Aider no modifico ningun archivo")
+        else:
+            etapas.etapa_verificar(run)
+            etapas.etapa_publicar(run)
+    except SafetyError:
+        raise
+    except Interrupted as e:
+        etapas.rescatar(run, str(e))
+    except AgentError as e:
+        log(cfg, f"el issue #{n} se corto: {e.reason}")
+        if e.log_text:
+            log(cfg, f"detalle del error: {tail(e.log_text, 500)}")
+        if run.branch and git_ops.hay_trabajo_seguro(cfg, run.branch):
+            etapas.rescatar(run, e.reason, e.log_text)
+        elif not run.branch:
+            run.result = "sin_pr"
+            run.failure = {"reason": e.reason, "log_text": e.log_text}
+            run.cp["failure_reason"] = e.reason
+            checkpoints.save_checkpoint(cfg, run.cp, dry_run)
+            github.comment_issue(cfg, n, f"🤖 **El agente local no pudo empezar este issue.**\n\nMotivo: {e.reason}.", dry_run)
+            github.set_labels(cfg, n, [LABEL_FAIL], [LABEL_DOING], dry_run)
+        else:
+            etapas.sin_cambios(run, e.reason)
+    except Exception as e:
+        log(cfg, f"error inesperado en el issue #{n}: {redact(repr(e))}")
+        etapas.rescatar(run, f"error inesperado: {redact(repr(e))[:200]}")
+    finally:
+        # 3. Siempre dejamos reporte Markdown (data/agent/runs/) y resumen final, incluso ante cortes.
+        etapas.finalizar_reporte(run)
+        etapas.resumen_final(run)
+
+    return run.result in ("pr_listo", "dry_run")
+
+
+def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, restart: bool = False,
+              decisions: list[str] | None = None) -> None:
+    """Un ciclo completo: recupera cortes, vigila CI de PRs propios, busca un issue y lo procesa."""
+    checkpoints.install_signal_handlers()
+    state = checkpoints.load_state(cfg)
+    if not dry_run:
+        etapas.recover_interrupted(cfg, state, dry_run)
+        checkpoints.save_state(cfg, state)
+
+    # Primero miramos el CI de lo que ya abrimos: arreglar un PR en rojo es más barato que empezar otro.
+    if state.get("watching"):
+        github.vigilar_ci(cfg, state, dry_run)
+        if not dry_run:
+            checkpoints.save_state(cfg, state)
+
+    issue = github.buscar_issue(cfg, only, dry_run=dry_run, restart=restart, decisions=decisions)
+    if not issue:
+        log(cfg, "sin issues para el agente" if only is None else f"no hay nada para hacer con el issue #{only} (ver motivos arriba)")
+        if dry_run:
+            log(cfg, "DRY RUN: no se hizo push ni PR. No habia issue para trabajar.")
+        return
+
+    # Topes del equipo: máximo de issues por día y máximo de PRs abiertos simultáneos.
+    retomando = bool(issue.get("_resume"))
+    done = checkpoints.issues_today(cfg, state)
+    if only is None and not retomando and done >= cfg.max_issues_per_day:
+        log(cfg, f"llegue al limite de {cfg.max_issues_per_day} issues por dia ({done} hoy); no tomo otro")
+        return
+    if only is None and not retomando and cfg.max_open_prs > 0:
+        abiertos = github.contar_prs_abiertos(cfg)
+        if abiertos >= cfg.max_open_prs:
+            log(cfg, f"hay {abiertos} PR(s) abiertos (tope MAX_OPEN_PRS={cfg.max_open_prs}); "
+                     f"no tomo un issue nuevo hasta que se mergeen o cierren")
+            return
+
+    github.ensure_labels(cfg, dry_run)
+    if not dry_run:
+        if not retomando:
+            checkpoints.count_issue_today(cfg, state)  # retomar no gasta un issue nuevo del día
+        state["current"] = {"issue": issue["number"], "started": now_local(cfg).isoformat()}
+        checkpoints.save_state(cfg, state)
+    try:
+        procesar_issue(cfg, issue, state, dry_run, restart=restart, decisions=decisions)
+    finally:
+        if not dry_run:
+            state["current"] = None
+            checkpoints.save_state(cfg, state)

@@ -404,6 +404,57 @@ Los prompts y las respuestas de Aider quedan en `data/agent/logs/`, el estado ge
 (issues del día, PRs vigilados) en `data/agent/state.json` y los checkpoints en `data/agent/state/`.
 El dry-run usa su propio checkpoint (`issue-<n>.dry.json`) para no confundir a una corrida real.
 
+### Cómo está organizado el código
+
+El agente ya no vive en un solo archivo gigante: `agent/agent.py` es solo el CLI fino (`argparse` + loop) y toda la lógica está separada por responsabilidad en `agent/guachiman_agent/`. Para entender el flujo completo en 2 minutos, empezá leyendo `agent/guachiman_agent/pipeline.py` (~130 líneas).
+
+```mermaid
+flowchart LR
+    CLI["agent.py<br/>CLI (argparse + loop)"] --> PIPE["pipeline.py<br/>receta: procesar_issue y run_cycle"]
+    PIPE --> ETAPAS["etapas.py<br/>una función por etapa + rescate"]
+    PIPE --> CP["checkpoints.py<br/>state.json, señales, checkpoints"]
+    PIPE --> GH["github.py<br/>gh, labels, PRs, vigilar_ci"]
+    ETAPAS --> GIT["git_ops.py<br/>ramas agente/, commit, push"]
+    ETAPAS --> PRM["prompts.py<br/>prompts, cableado, decisiones"]
+    ETAPAS --> AID["aider.py<br/>Aider, tokens, validación resumen"]
+    ETAPAS --> POST["postproceso.py<br/>rutas, gofmt, CRLF, diff -w"]
+    ETAPAS --> VER["verificacion.py<br/>gofmt -l, vet, test, build, alcance"]
+    ETAPAS --> REP["reporte.py<br/>Markdown en data/agent/runs/"]
+    ETAPAS --> GH
+    CFG["config.py<br/>env, Config, redact, log, run"] -.-> PIPE
+    CFG -.-> ETAPAS
+```
+
+| Archivo | Responsabilidad |
+|---|---|
+| `agent/agent.py` | CLI fino (`--once`, `--dry-run`, `--issue`, `--restart`, `--decision`, `--list-models`) y loop. |
+| `agent/guachiman_agent/pipeline.py` | Receta corta y legible de arriba a abajo: `procesar_issue` y `run_cycle`. |
+| `agent/guachiman_agent/etapas.py` | Una función por etapa (`reclamar`, `preparar_rama`, `implementar`, `aplicar_decisiones`, `verificar`, `publicar`, `rescatar`). |
+| `agent/guachiman_agent/config.py` | Variables de entorno, `Config`, `redact`, `log`, `Deadline` y `run`. |
+| `agent/guachiman_agent/checkpoints.py` | `state.json`, señales (`SIGTERM`/`SIGINT`) y checkpoints atómicos en `data/agent/state/`. |
+| `agent/guachiman_agent/git_ops.py` | Clonado, ramas `agente/`, guardas de seguridad, `commit_cambios` y `push_rama`. |
+| `agent/guachiman_agent/postproceso.py` | Saneamiento de rutas basura, `gofmt -w`, espacios finales, CRLF/LF y `git diff -w`. |
+| `agent/guachiman_agent/prompts.py` | `build_prompt`, `build_fix_prompt`, `build_decision_prompt`, cableado por área y decisiones de Samuel. |
+| `agent/guachiman_agent/aider.py` | Invocación de Aider, parseo de tokens/costo y validación del resumen del PR. |
+| `agent/guachiman_agent/verificacion.py` | `gofmt -l`, `go vet`, `go test` (flaky + `AGENT_KNOWN_ENV_FAILURES`), `go build`, smoke y alcance Go. |
+| `agent/guachiman_agent/github.py` | Interacción con `gh`: labels, plantilla de PR, tope `MAX_OPEN_PRS` y `vigilar_ci`. |
+| `agent/guachiman_agent/reporte.py` | Genera el reporte Markdown de cada corrida en `data/agent/runs/`. |
+
+### Cómo leer una run
+
+Al terminar **cada** corrida (real, `--dry-run` o interrumpida en rescate), el agente escribe un reporte en:
+
+```
+data/agent/runs/issue-<n>-<YYYYMMDD-HHMMSS>.md
+```
+
+La ruta exacta también aparece en el resumen final que imprime el contenedor. Cada reporte incluye:
+
+- **Encabezado:** número y título del issue, modo (`real` / `dry-run`), duración total, rama, link del PR (si quedó en borrador, el motivo exacto) y estado final.
+- **Línea de tiempo de etapas:** tabla con inicio, duración y resultado de cada etapa (`reclamar`, `preparar_rama`, `implementar`/`aplicar_decisiones`, `verificar`, `publicar`, `rescate`).
+- **Llamadas al LLM / Aider:** etapa, modelo usado, duración y tokens/costo parseados del log de Aider (`n/d` si el proveedor no los informa).
+- **Archivos tocados**, **Verificación** (cada check OK/FALLO, tests *flaky*, fallos conocidos de entorno y alcance Go), **Acciones de post-proceso** (`gofmt`, espacios finales, CRLF/LF, rutas saneadas), **Decisiones de Samuel aplicadas** y **enlaces a los logs crudos** (`data/agent/logs/`).
+
 ### Decisiones de diseño y límites
 
 - **Un issue a la vez.** Es más fácil de seguir (para aprender y para depurar), no compite

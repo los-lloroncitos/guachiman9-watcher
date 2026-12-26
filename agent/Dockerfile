@@ -42,6 +42,7 @@ ENV TZ=America/Argentina/Buenos_Aires \
 
 WORKDIR /app
 COPY agent.py /app/agent.py
+COPY guachiman_agent /app/guachiman_agent
 RUN mkdir -p /data/agent && useradd -m agente && chown -R agente /data
 USER agente
 
