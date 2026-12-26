@@ -15,6 +15,7 @@ from . import config
 from .config import AgentError, Config, Deadline, log, now_local, redact, tail
 from .git_ops import changed_files
 from .postproceso import postprocesar_cambios_aider
+from . import trazas
 
 # ---------------------------------------------------------------- LLM: URL y modelos
 
@@ -133,13 +134,18 @@ def implementar(cfg: Config, issue: dict, message: str, deadline: Deadline, inte
              f"maximo {int(timeout // 60)} min")
     # La clave va por variable de entorno, no por argumento: asi no aparece en la lista de procesos.
     t0 = time.monotonic()
-    proc = config.run(aider_cmd(cfg, msg_file, files=files), cwd=cfg.repo_dir, timeout=timeout, extra_env={
-        "OPENAI_API_KEY": cfg.api_key,
-        "AIDER_OPENAI_API_KEY": cfg.api_key,
-        "OPENAI_API_BASE": normalize_api_base(cfg.api_base),
-    })
-    elapsed = time.monotonic() - t0
-    out = redact((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else ""))
+    # Span 'aider: <intento>' en Phoenix (si las trazas estan apagadas, no cambia nada).
+    with trazas.LlamadaAider(cfg, intento, archivos_contexto=len(files or [])) as llamada:
+        cmd, env_trazas = llamada.comando_y_entorno(aider_cmd(cfg, msg_file, files=files))
+        proc = config.run(cmd, cwd=cfg.repo_dir, timeout=timeout, extra_env={
+            "OPENAI_API_KEY": cfg.api_key,
+            "AIDER_OPENAI_API_KEY": cfg.api_key,
+            "OPENAI_API_BASE": normalize_api_base(cfg.api_base),
+            **env_trazas,
+        })
+        elapsed = time.monotonic() - t0
+        out = redact((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else ""))
+        llamada.terminar(proc.returncode, tokens_costo=parsear_tokens_aider(out))
     aider_log_path = msg_file.replace(".md", ".aider.log")
     with open(aider_log_path, "w", encoding="utf-8") as f:
         f.write(out)

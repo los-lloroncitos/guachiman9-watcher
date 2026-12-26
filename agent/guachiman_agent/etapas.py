@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 import time
 
-from . import aider, checkpoints, config, git_ops, github, postproceso, prompts, reporte, verificacion
+from . import aider, checkpoints, config, git_ops, github, postproceso, prompts, reporte, trazas, verificacion
 from .checkpoints import (
     Interrupted,
     STAGES,
@@ -58,6 +58,8 @@ class Run:
         self.pr: dict | None = cp.get("pr")
         self.would = ""                      # qué hubiera pasado (solo dry-run)
         self.report = reporte.RunReport(cfg, issue, dry_run=dry_run, resume=resume)
+        # Span raiz de la corrida en Phoenix (no hace nada si las trazas estan apagadas).
+        trazas.iniciar_corrida(cfg, issue, dry_run, resume)
         self.report.decisions_applied = list(self.decisions)
         self.report_path = ""
 
@@ -94,6 +96,7 @@ def guardar_wip(run: Run, mensaje: str) -> bool:
     return nuevo
 
 
+@trazas.etapa_trazada('reclamar')
 def etapa_reclamar(run: Run, restart: bool = False, continue_branch: str = "") -> None:
     """Marca el issue con `agente:en-curso` si todavía no estaba reclamado."""
     inicio, t0 = now_local(run.cfg), time.monotonic()
@@ -109,6 +112,7 @@ def etapa_reclamar(run: Run, restart: bool = False, continue_branch: str = "") -
     run.report.registrar_etapa("reclamar", inicio, time.monotonic() - t0, "OK")
 
 
+@trazas.etapa_trazada('preparar_rama')
 def etapa_preparar_rama(run: Run, continue_branch: str = "") -> None:
     """Clona/actualiza el repo y deja lista la rama `agente/<n>-<slug>` (nueva o retomada)."""
     cfg, cp = run.cfg, run.cp
@@ -131,6 +135,7 @@ def etapa_preparar_rama(run: Run, continue_branch: str = "") -> None:
     run.report.registrar_etapa("preparar_rama", inicio, time.monotonic() - t0, res)
 
 
+@trazas.etapa_trazada('implementar')
 def etapa_implementar(run: Run) -> bool:
     """Le pide a Aider que resuelva el issue. Devuelve False si no produjo ningún cambio."""
     cfg, cp = run.cfg, run.cp
@@ -192,6 +197,7 @@ def archivos_contexto_decisiones(cfg: Config, issue: dict, max_files: int = 15) 
     return out
 
 
+@trazas.etapa_trazada('aplicar_decisiones')
 def etapa_aplicar_decisiones(run: Run) -> bool:
     """Aplica decisiones vinculantes de Samuel sobre una rama/PR que ya existe (sin empezar de cero)."""
     cfg, cp = run.cfg, run.cp
@@ -211,6 +217,7 @@ def etapa_aplicar_decisiones(run: Run) -> bool:
     return ok
 
 
+@trazas.etapa_trazada('verificar')
 def etapa_verificar(run: Run) -> None:
     """Verifica y, si falla, le pide a Aider que corrija hasta MAX_FIX_ITERATIONS veces.
 
@@ -276,6 +283,7 @@ def etapa_verificar(run: Run) -> None:
     )
 
 
+@trazas.etapa_trazada('publicar')
 def etapa_publicar(run: Run) -> None:
     """Sanea, chequea alcance/formato/capturas/decisiones, hace push final y abre/actualiza el PR."""
     cfg = run.cfg
@@ -399,6 +407,7 @@ def sin_cambios(run: Run, motivo: str) -> None:
         run.would = f"no hubiera abierto PR ({motivo}) y hubiera puesto '{LABEL_FAIL}'"
 
 
+@trazas.etapa_trazada('rescate')
 def rescatar(run: Run, motivo: str, log_text: str = "") -> None:
     """Ante un corte (señal, timeout o error), guarda el checkpoint e intenta dejar un PR borrador.
 
@@ -457,6 +466,8 @@ def finalizar_reporte(run: Run) -> str:
             run.report.touched_files = verificacion.archivos_modificados_en_rama(run.cfg)
         except Exception:
             pass
+    # Cerramos la traza antes de escribir el reporte para poder incluir el link a Phoenix.
+    run.report.trace_url = trazas.cerrar_corrida(run)
     try:
         run.report_path = reporte.escribir_reporte_run(run.cfg, run.report)
     except Exception as e:

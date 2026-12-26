@@ -30,6 +30,12 @@ RUN curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${TARGETARCH}.tar.gz" -o
 
 RUN pip install --no-cache-dir aider-chat==0.86.2
 
+# Trazas opcionales hacia Arize Phoenix (ver guachiman_agent/trazas.py).
+# arize-phoenix-otel configura OpenTelemetry; el instrumentador de litellm registra cada
+# llamada al LLM que hace Aider. Son livianas: NO instalamos el servidor de Phoenix aca
+# (ese corre en su propio contenedor). Si no se usan, no se importan.
+RUN pip install --no-cache-dir arize-phoenix-otel==0.17.4 openinference-instrumentation-litellm==0.1.65
+
 ENV TZ=America/Argentina/Buenos_Aires \
     DATA_DIR=/data \
     PYTHONUNBUFFERED=1 \

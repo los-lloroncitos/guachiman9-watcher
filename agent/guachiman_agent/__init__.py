@@ -11,6 +11,8 @@ Organizado por responsabilidad para facilitar la lectura (y su uso en clase):
 - `github`: interacción con `gh` (labels, PRs con plantilla del equipo, CI).
 - `reporte`: reporte Markdown por corrida en `data/agent/runs/`.
 - `etapas`: una función por etapa del flujo.
+- `trazas`: trazas opcionales hacia Arize Phoenix (span raíz por corrida, etapas y llamadas a Aider).
+- `aider_otel`: arranque de Aider con instrumentación de litellm para las trazas.
 - `pipeline`: receta corta (`procesar_issue` y `run_cycle`) que orquesta las etapas."""
 from . import (
     aider,

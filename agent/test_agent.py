@@ -1174,5 +1174,136 @@ class TestReportePorRun(Base):
         self.assertIn("rescate", md)
         self.assertIn("SIGTERM", md)
 
+
+class TestTrazasPhoenix(Base):
+    """Trazas opcionales hacia Arize Phoenix. Sin Phoenix real: probamos el camino apagado y los casos de falla."""
+
+    def _reset(self):
+        agent.trazas._S.update(checked=False, enabled=False, provider=None, tracer=None, endpoint="")
+        agent.trazas._RUN.update(span=None, token=None, trace_id="", stages={})
+
+    def setUp(self):
+        super().setUp()
+        self._reset()
+
+    def tearDown(self):
+        self._reset()
+        super().tearDown()
+
+    def _reporte(self, n):
+        files = [f for f in os.listdir(self.cfg.runs_dir) if f.startswith(f"issue-{n}-") and f.endswith(".md")]
+        self.assertEqual(len(files), 1)
+        with open(os.path.join(self.cfg.runs_dir, files[0]), encoding="utf-8") as f:
+            return f.read()
+
+    def test_apagado_por_defecto_no_cambia_nada(self):
+        self.assertFalse(agent.trazas.pedido_por_configuracion())
+        self.assertFalse(agent.trazas.activo())
+        self.world.issues = [issue(203, ["agente"])]
+        agent.run_cycle(self.cfg, dry_run=True)
+        aider_cmds = [c for c in self.world.calls if c[0] == "aider"]
+        self.assertTrue(aider_cmds, "con trazas apagadas se llama a 'aider' directamente")
+        self.assertFalse([c for c in self.world.calls if "guachiman_agent.aider_otel" in c])
+        self.assertNotIn("Traza en Phoenix", self._reporte(203))
+
+    def test_agent_tracing_false_gana_aunque_haya_endpoint(self):
+        with mock.patch.dict(os.environ, {"AGENT_TRACING": "false", "PHOENIX_COLLECTOR_ENDPOINT": "http://phoenix:6006"}):
+            self.assertFalse(agent.trazas.pedido_por_configuracion())
+
+    def test_endpoint_solo_tambien_prende_y_completa_la_ruta(self):
+        with mock.patch.dict(os.environ, {"PHOENIX_COLLECTOR_ENDPOINT": "http://phoenix:6006"}):
+            os.environ.pop("AGENT_TRACING", None)
+            self.assertTrue(agent.trazas.pedido_por_configuracion())
+            self.assertEqual(agent.trazas.endpoint_collector(), "http://phoenix:6006/v1/traces")
+        self.assertEqual(agent.trazas.endpoint_collector(), "http://phoenix:6006/v1/traces")
+
+    def test_phoenix_caido_no_rompe_la_corrida(self):
+        # Puerto cerrado: Phoenix no responde.
+        with mock.patch.dict(os.environ, {"AGENT_TRACING": "true",
+                                          "PHOENIX_COLLECTOR_ENDPOINT": "http://127.0.0.1:9/v1/traces"}):
+            self._reset()
+            self.assertFalse(agent.trazas.activo())
+            self.world.issues = [issue(204, ["agente"])]
+            self.assertTrue(agent.run_cycle(self.cfg, dry_run=True) is None)
+        self.assertTrue([c for c in self.world.calls if c[0] == "aider"])
+        self.assertNotIn("Traza en Phoenix", self._reporte(204))
+
+    def test_librerias_faltantes_no_rompen(self):
+        with mock.patch.dict(os.environ, {"AGENT_TRACING": "true"}), \
+             mock.patch.object(agent.trazas, "phoenix_responde", return_value=True), \
+             mock.patch.dict(sys.modules, {"phoenix.otel": None}):
+            self._reset()
+            self.assertFalse(agent.trazas.activo())
+
+    def test_parse_tokens_de_aider(self):
+        p = agent.trazas._parse_tokens("12k sent, 1.5k received. Cost: $0.02 message, $0.05 session.")
+        self.assertEqual(p, {"prompt": 12000, "completion": 1500, "cost": 0.02})
+        self.assertEqual(agent.trazas._parse_tokens("100 sent, 20 received."), {"prompt": 100, "completion": 20})
+        self.assertEqual(agent.trazas._parse_tokens("n/d"), {})
+
+    def test_llamada_aider_apagada_devuelve_el_comando_original(self):
+        with agent.trazas.LlamadaAider(self.cfg, "implementacion") as ll:
+            cmd, extra = ll.comando_y_entorno(["aider", "--model", "x"])
+            self.assertEqual(cmd, ["aider", "--model", "x"])
+            self.assertEqual(extra, {})
+            ll.terminar(0)
+
+    def _activar_en_memoria(self):
+        """Prende las trazas con un exportador en memoria (sin red ni Phoenix)."""
+        try:
+            from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+            from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+            from phoenix.otel import register
+        except ImportError:
+            self.skipTest("librerias de trazas no instaladas")
+        provider = register(endpoint="http://127.0.0.1:9/v1/traces", verbose=False, set_global_tracer_provider=False)
+        # Sacamos el exportador real y ponemos uno en memoria.
+        for proc in list(getattr(provider, "_active_span_processor")._span_processors):
+            provider._active_span_processor._span_processors = ()
+        exporter = InMemorySpanExporter()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        agent.trazas._S.update(checked=True, enabled=True, provider=provider,
+                               tracer=provider.get_tracer("test"), endpoint="http://phoenix:6006/v1/traces")
+        return exporter
+
+    def test_corrida_con_trazas_arma_arbol_y_link_en_reporte(self):
+        exporter = self._activar_en_memoria()
+        self.world.issues = [issue(205, ["agente"])]
+        with mock.patch.object(agent.trazas, "link_traza", side_effect=lambda tid: f"http://localhost:6006/t/{tid}"):
+            agent.run_cycle(self.cfg, dry_run=True)
+        spans = exporter.get_finished_spans()
+        by_id = {s.context.span_id: s for s in spans}
+        names = [s.name for s in spans]
+        self.assertIn("corrida issue #205", names)
+        root = next(s for s in spans if s.name == "corrida issue #205")
+        self.assertIsNone(root.parent)
+        self.assertEqual(root.attributes["guachiman.issue"], 205)
+        etapas = [s for s in spans if s.name.startswith("etapa: ")]
+        self.assertTrue(etapas)
+        for s in etapas:
+            self.assertEqual(s.parent.span_id, root.context.span_id)
+        aider_spans = [s for s in spans if s.name.startswith("aider: ")]
+        self.assertTrue(aider_spans)
+        for s in aider_spans:
+            padre = by_id[s.parent.span_id]
+            self.assertTrue(padre.name.startswith("etapa: "), padre.name)
+        # La llamada a Aider paso por el arranque con trazas y llevo el traceparent del padre.
+        self.assertTrue([c for c in self.world.calls if "guachiman_agent.aider_otel" in c])
+        self.assertIn("Traza en Phoenix", self._reporte(205))
+        self.assertEqual(len({s.context.trace_id for s in spans}), 1)
+
+    def test_etapa_que_falla_cierra_su_span_con_error(self):
+        exporter = self._activar_en_memoria()
+        self.world.issues = [issue(206, ["agente"])]
+        def verificar_corte(cfg, deadline):
+            raise agent.Interrupted("recibi SIGTERM")
+        with mock.patch.object(agent.verificacion, "verificar", verificar_corte), \
+             mock.patch.object(agent.trazas, "link_traza", return_value=""):
+            agent.run_cycle(self.cfg)
+        names = [s.name for s in exporter.get_finished_spans()]
+        self.assertIn("etapa: verificar", names)
+        self.assertIn("corrida issue #206", names)
+        self.assertEqual(agent.trazas._RUN["span"], None)
+
 if __name__ == "__main__":
     unittest.main()

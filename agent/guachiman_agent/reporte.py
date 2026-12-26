@@ -12,6 +12,8 @@ import time
 from .checkpoints import issue_log_files
 from .config import Config, log, now_local, redact
 
+from . import trazas
+
 
 def _fmt_duracion(segundos: float) -> str:
     if segundos < 0:
@@ -50,8 +52,17 @@ class RunReport:
         self.env_failures: list[str] = []
         self.postprocess_actions: list[str] = []
         self.raw_logs: list[str] = []
+        self.trace_url: str = ''   # link a la traza en Phoenix (solo si las trazas estan activas)
+
+    def registrar_etapa_inicio(self, etapa: str) -> None:
+        """Marca el comienzo de una etapa. Hoy solo abre el span de la etapa en Phoenix (si hay trazas).
+
+        Lo llama el decorador de etapas, asi cada etapa abre su span sin tocar su propio codigo."""
+        trazas.etapa_inicio(etapa)
 
     def registrar_etapa(self, etapa: str, inicio: dt.datetime, duracion_s: float, resultado: str) -> None:
+        # El mismo evento que arma la linea de tiempo del reporte cierra el span de la etapa.
+        trazas.etapa_fin(etapa, resultado)
         self.timeline.append({
             "etapa": etapa,
             "inicio": inicio.strftime("%H:%M:%S"),
@@ -112,6 +123,10 @@ def renderizar_reporte_md(cfg: Config, report: RunReport) -> str:
         f"- **Rama:** `{report.branch or '(sin rama)'}`",
         f"- **PR:** {pr_line}",
         f"- **Estado final:** `{report.final_status}`",
+    ]
+    if report.trace_url:
+        lines.append(f"- **Traza en Phoenix:** {report.trace_url}")
+    lines += [
         "",
         "## Línea de tiempo de etapas",
         "",

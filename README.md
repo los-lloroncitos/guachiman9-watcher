@@ -439,6 +439,8 @@ flowchart LR
 | `agent/guachiman_agent/verificacion.py` | `gofmt -l`, `go vet`, `go test` (flaky + `AGENT_KNOWN_ENV_FAILURES`), `go build`, smoke y alcance Go. |
 | `agent/guachiman_agent/github.py` | Interacción con `gh`: labels, plantilla de PR, tope `MAX_OPEN_PRS` y `vigilar_ci`. |
 | `agent/guachiman_agent/reporte.py` | Genera el reporte Markdown de cada corrida en `data/agent/runs/`. |
+| `agent/guachiman_agent/trazas.py` | Trazas opcionales hacia Arize Phoenix: span raíz por corrida, spans por etapa y por llamada a Aider. |
+| `agent/guachiman_agent/aider_otel.py` | Arranque de Aider con el instrumentador de litellm, para ver sus llamadas al LLM dentro de la traza. |
 
 ### Cómo leer una run
 
@@ -454,6 +456,80 @@ La ruta exacta también aparece en el resumen final que imprime el contenedor. C
 - **Línea de tiempo de etapas:** tabla con inicio, duración y resultado de cada etapa (`reclamar`, `preparar_rama`, `implementar`/`aplicar_decisiones`, `verificar`, `publicar`, `rescate`).
 - **Llamadas al LLM / Aider:** etapa, modelo usado, duración y tokens/costo parseados del log de Aider (`n/d` si el proveedor no los informa).
 - **Archivos tocados**, **Verificación** (cada check OK/FALLO, tests *flaky*, fallos conocidos de entorno y alcance Go), **Acciones de post-proceso** (`gofmt`, espacios finales, CRLF/LF, rutas saneadas), **Decisiones de Samuel aplicadas** y **enlaces a los logs crudos** (`data/agent/logs/`).
+
+
+### Ver las runs en Phoenix
+
+[Arize Phoenix](https://github.com/Arize-ai/phoenix) es una herramienta **open source** de observabilidad
+para apps con LLM. Acá corre **en tu Mac, dentro de Docker**: no usa la nube de Arize ni pide cuenta.
+Muestra cada corrida del agente como una **traza**: un árbol de pasos (*spans*) con su duración,
+y dentro de cada llamada a Aider, las llamadas reales al LLM con su prompt, su respuesta y sus tokens.
+
+```mermaid
+flowchart LR
+    subgraph agente["contenedor agent"]
+        RUN["corrida issue #N<br/>(span raíz)"] --> ET["etapa: implementar<br/>(span por etapa)"]
+        ET --> AID["aider: implementacion<br/>(span por llamada a Aider)"]
+        AID -. "lanza" .-> SUB["proceso Aider<br/>aider_otel + instrumentador litellm"]
+    end
+    SUB -- "completion (LLM)" --> PROXY["proxy 4Geeks"]
+    RUN -- "OTLP HTTP<br/>phoenix:6006/v1/traces" --> PHX["contenedor phoenix<br/>(perfil phoenix)"]
+    SUB -- "OTLP HTTP" --> PHX
+    PHX --> UI["navegador de la Mac<br/>http://localhost:6006"]
+    RUN -. "link a la traza" .-> REP["data/agent/runs/issue-N-*.md"]
+```
+
+**1. Levantar Phoenix** (solo cuando lo quieras usar; sin el perfil `phoenix` no arranca):
+
+```bash
+cd ~/guachiman9-watcher
+docker compose --profile phoenix up -d phoenix
+docker compose logs phoenix | tail -n 5     # tiene que decir "Phoenix is up and running"
+```
+
+**2. Prender las trazas del agente**: en `.env`, poné
+
+```bash
+AGENT_TRACING=true
+```
+
+y reconstruí la imagen del agente una vez (trae las librerías de trazas): `docker compose build agent`.
+Después corré el agente como siempre, por ejemplo `docker compose run --rm agent --issue N --dry-run`.
+Si Phoenix está apagado o no responde, el agente lo avisa en el log (`trazas: Phoenix no responde...`) y sigue igual, sin trazas.
+
+**3. Abrir la UI**: [http://localhost:6006](http://localhost:6006). Entrá al proyecto **guachiman9-agente**
+y a la pestaña **Traces**. Cada fila es una corrida (`corrida issue #N`). El reporte Markdown de la corrida
+(`data/agent/runs/`) trae el link directo en **Traza en Phoenix**.
+
+**4. Leer una traza**: hacé clic en una corrida y se abre el árbol:
+
+| Span | Qué muestra |
+|---|---|
+| `corrida issue #N` | La corrida entera: issue, modelo, modo (real / dry-run), resultado, rama y PR. |
+| `etapa: reclamar`, `etapa: implementar`, `etapa: verificar`... | Las mismas etapas y resultados de la línea de tiempo del reporte Markdown. En rojo si terminaron en FALLO o ERROR. |
+| `aider: implementacion`, `aider: fix-1`, `aider: decisiones` | Una ejecución de Aider: código de salida, archivos modificados y los tokens/costo que imprime Aider. |
+| `completion` | Cada llamada real al LLM dentro de Aider: modelo, mensajes de entrada, respuesta, tokens y costo (si el proveedor lo informa). |
+
+Para clase, lo interesante es abrir un `completion` y ver exactamente qué prompt recibió el modelo
+(incluye el mapa del repo y los archivos en contexto) y qué diff devolvió.
+
+**Cómo llegan las llamadas de Aider**: Aider corre como subproceso, así que el agente no puede
+instrumentarlo desde afuera. Con las trazas prendidas, el agente lanza `python -m guachiman_agent.aider_otel`
+en vez de `aider`. Ese módulo activa el instrumentador de litellm dentro del proceso de Aider y le pasa,
+por variable de entorno (`traceparent`), el span padre. Con las trazas apagadas se llama a `aider` como siempre.
+
+**Privacidad**: las trazas guardan prompts y respuestas del LLM en `data/phoenix/` (queda en tu Mac y no se sube a GitHub).
+La UI solo escucha en `127.0.0.1`.
+
+**Apagar Phoenix** (las trazas quedan guardadas en `data/phoenix/`):
+
+```bash
+docker compose --profile phoenix stop phoenix
+```
+
+Variables: `AGENT_TRACING` (`false` por defecto), `PHOENIX_COLLECTOR_ENDPOINT` (vacío = `http://phoenix:6006/v1/traces`;
+si la definís sin definir `AGENT_TRACING`, también prende las trazas), `PHOENIX_PROJECT_NAME` (`guachiman9-agente`)
+y `PHOENIX_UI_URL` (`http://localhost:6006`, solo para el link del reporte).
 
 ### Decisiones de diseño y límites
 

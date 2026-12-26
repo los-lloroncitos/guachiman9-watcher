@@ -86,8 +86,42 @@ services:
       AGENT_COMMENTS: ${AGENT_COMMENTS:-false}
       AGENT_KNOWN_ENV_FAILURES: ${AGENT_KNOWN_ENV_FAILURES:-TestHeadlessDemoFinishes}
       ISSUE_TIMEOUT_MINUTES: ${ISSUE_TIMEOUT_MINUTES:-45}
+      # Trazas en Arize Phoenix (opcional). Prender con AGENT_TRACING=true en .env.
+      AGENT_TRACING: ${AGENT_TRACING:-}
+      # Vacio = http://phoenix:6006/v1/traces (el servicio phoenix de esta red de compose).
+      PHOENIX_COLLECTOR_ENDPOINT: ${PHOENIX_COLLECTOR_ENDPOINT:-}
+      PHOENIX_PROJECT_NAME: ${PHOENIX_PROJECT_NAME:-guachiman9-agente}
+      # URL que se escribe en el reporte de cada corrida (la que abris en el navegador de la Mac).
+      PHOENIX_UI_URL: ${PHOENIX_UI_URL:-http://localhost:6006}
     volumes:
       - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # Arize Phoenix (open source, auto-hospedado): UI para ver las trazas de cada corrida del agente.
+  # Es OPT-IN: solo arranca con el perfil "phoenix", asi no gasta RAM de la Mac mini si no lo usas.
+  #   docker compose --profile phoenix up -d phoenix
+  # Recibe spans por OTLP HTTP en el puerto 6006 (dentro de la red de compose, servicio "phoenix").
+  # El puerto 4317 (OTLP gRPC) queda solo dentro de la red: no hace falta publicarlo.
+  phoenix:
+    profiles: ["phoenix"]
+    image: arizephoenix/phoenix:version-23.3.0
+    container_name: guachiman9-phoenix
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:6006:6006"   # solo la propia Mac puede abrir la UI
+    environment:
+      PHOENIX_WORKING_DIR: /data          # SQLite y datos en el volumen persistente
+      PHOENIX_ENABLE_PROMETHEUS: "false"  # no usamos metricas: menos cosas corriendo
+      # Phoenix trae sandboxes para evaluar codigo (Deno/WASM). No los usamos para ver trazas.
+      PHOENIX_ALLOWED_SANDBOX_PROVIDERS: NONE
+      TZ: America/Argentina/Buenos_Aires
+    volumes:
+      - ./data/phoenix:/data
+    mem_limit: 1536m   # tope de seguridad: si algo crece de mas, no se come la RAM de la Mac
     logging:
       driver: json-file
       options:
