@@ -114,6 +114,9 @@ services:
     ports:
       - "127.0.0.1:6006:6006"   # solo la propia Mac puede abrir la UI
     environment:
+      # Desde Phoenix 21 la imagen de Docker prende login por defecto (escucha en ::) y exige API key
+      # para mandar trazas. Lo apagamos: la UI solo se publica en 127.0.0.1 de la Mac, no en la red.
+      PHOENIX_ENABLE_AUTH: "false"
       PHOENIX_WORKING_DIR: /data          # SQLite y datos en el volumen persistente
       PHOENIX_ENABLE_PROMETHEUS: "false"  # no usamos metricas: menos cosas corriendo
       # Phoenix trae sandboxes para evaluar codigo (Deno/WASM). No los usamos para ver trazas.
