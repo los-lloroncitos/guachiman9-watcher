@@ -1,0 +1,92 @@
+services:
+  watcher:
+    build: .
+    image: guachiman9-watcher:local
+    container_name: guachiman9-watcher
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      REPO: ${REPO:-los-lloroncitos/guachiman9}
+      # Docker Model Runner (desde un contenedor tambien sirve http://model-runner.docker.internal/engines/v1)
+      # Alternativa Ollama nativo: http://host.docker.internal:11434/v1
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:12434/engines/v1}
+      LLM_MODEL: ${LLM_MODEL:-ai/qwen3.5:9b}
+      POLL_MINUTES: ${POLL_MINUTES:-15}
+      ACTIVE_HOURS: ${ACTIVE_HOURS:-09-24}
+      TZ_NAME: ${TZ_NAME:-America/Argentina/Buenos_Aires}
+      TZ: America/Argentina/Buenos_Aires
+      DATA_DIR: /data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+  # Revision nocturna (03:00 ART). Misma imagen que el watcher.
+  # Monta nightly.py y watcher.py desde la carpeta: la imagen solo copia watcher.py
+  # y asi no hace falta tocar el Dockerfile.
+  nightly:
+    build: .
+    image: guachiman9-watcher:local
+    container_name: guachiman9-nightly
+    restart: unless-stopped
+    entrypoint: ["python", "/app/nightly.py"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      REPO: ${REPO:-los-lloroncitos/guachiman9}
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:12434/engines/v1}
+      LLM_MODEL: ${LLM_MODEL:-ai/qwen3.5:9b}
+      NIGHTLY_AT: ${NIGHTLY_AT:-03:00}
+      TZ_NAME: ${TZ_NAME:-America/Argentina/Buenos_Aires}
+      TZ: America/Argentina/Buenos_Aires
+      DATA_DIR: /data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data
+      - ./nightly.py:/app/nightly.py:ro
+      - ./watcher.py:/app/watcher.py:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  # Agente de issues: toma issues con label `agente`, los resuelve con Aider
+  # (modelo del proxy de 4Geeks) y abre PRs en ramas agente/<n>-<slug>.
+  agent:
+    build: ./agent
+    image: guachiman9-agent:local
+    container_name: guachiman9-agent
+    restart: unless-stopped
+    # Si lo frenan (SIGTERM), el agente guarda el checkpoint y trata de subir el WIP
+    # y abrir un PR borrador antes de salir; le damos tiempo para eso.
+    stop_grace_period: 120s
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      REPO: ${REPO:-los-lloroncitos/guachiman9}
+      OPENAI_API_BASE: ${OPENAI_API_BASE:-https://llm.4geeks.ai}
+      AGENT_MODEL: ${AGENT_MODEL:-}
+      POLL_MINUTES: ${POLL_MINUTES:-15}
+      ACTIVE_HOURS: ${ACTIVE_HOURS:-09-24}
+      TZ_NAME: ${TZ_NAME:-America/Argentina/Buenos_Aires}
+      TZ: America/Argentina/Buenos_Aires
+      DATA_DIR: /data
+      MAX_ISSUES_PER_DAY: ${MAX_ISSUES_PER_DAY:-3}
+      ISSUE_TIMEOUT_MINUTES: ${ISSUE_TIMEOUT_MINUTES:-45}
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

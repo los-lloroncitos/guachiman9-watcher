@@ -1,0 +1,497 @@
+# guachiman9-watcher
+
+Tres programas chicos, en Python y Docker Compose, que ayudan a mantener **[los-lloroncitos/guachiman9](https://github.com/los-lloroncitos/guachiman9)** desde una Mac mini:
+
+| Carpeta / archivo | Qué hace |
+|---|---|
+| `watcher.py` | **Vigilante de PRs.** Revisa los PRs cada 15 minutos y avisa por webhook solo cuando hay algo accionable (CI en rojo, cambios pedidos, conflicto, listo para mergear). |
+| `nightly.py` | **Revisión nocturna.** A las 03:00 ART resume los PRs mergeados y los issues nuevos de las últimas 24 h. |
+| `agent/` | **Agente de issues.** Toma los issues con label `agente`, los resuelve con Aider y un LLM, y abre un PR para que lo revise una persona. |
+
+Es **código educativo**: está pensado para mostrarse en clase de AI Engineering, así que los pasos están separados en funciones, los comentarios explican el *porqué* y el README tiene diagramas.
+
+Para empezar, cloná el repo y copiá la plantilla de configuración:
+
+```bash
+git clone https://github.com/los-lloroncitos/guachiman9-watcher.git
+cd guachiman9-watcher
+cp .env.example .env   # completá los tokens y claves; .env nunca se sube a GitHub
+```
+
+Vigilante de PRs de **los-lloroncitos/guachiman9** para la Mac mini M4 (16 GB).
+Reemplaza el polling manual de CI/PRs que hoy hace Roger (y gasta uso de Grok Bot):
+revisa GitHub cada 15 minutos en horario activo y **solo avisa cuando hay algo accionable**.
+
+## Cómo funciona
+
+1. Cada `POLL_MINUTES` (15) dentro de `ACTIVE_HOURS` (09-24, hora de Buenos Aires) lee con `gh`:
+   PRs abiertos + los últimos PRs mergeados.
+2. Compara contra `data/state.json`. Si nada cambió, escribe **una línea** en el log y duerme.
+3. Si cambió algo, arma eventos compactos:
+   - `ci_red` – el CI pasó a rojo (**accionable**)
+   - `changes_requested` – un revisor pidió cambios (**accionable**)
+   - `conflict` – apareció un conflicto con la base (**accionable**)
+   - `ready_to_merge` – aprobado + CI ok + sin conflictos + no draft (**accionable**)
+   - `ci_green`, `merged`, `closed`, `pr_opened` – informativos
+   - `review_comments` – comentarios nuevos (generales, de review o inline). Informativo,
+     salvo que el modelo local lo clasifique como **bloqueante**.
+4. Para CI en rojo (log del run fallido, recortado; si el log venció usa pasos fallidos y anotaciones)
+   y para comentarios, le pide al **modelo local** un resumen de 2-3 líneas en español y una
+   clasificación `bloqueante | menor | informativo`. Se manda `"reasoning_effort": "none"`
+   (y `chat_template_kwargs.enable_thinking=false`); si el servidor rechaza esos parámetros,
+   reintenta sin ellos. Si el modelo no responde, usa un resumen crudo.
+5. Todos los eventos se agregan a `data/events.jsonl`.
+6. Solo los accionables se envían con `POST WEBHOOK_URL` con body `{"events": [...]}`
+   El POST va firmado en el header `X-Watcher-Signature` con formato estilo Stripe:
+   `t=<unix seconds>,v1=<hex HMAC-SHA256 de "<t>.<body crudo>">`. El secreto se lee de
+   `WEBHOOK_SECRET` o, si está vacío, del archivo `WEBHOOK_SECRET_FILE` (default `/data/.webhook_secret`,
+   o sea `./data/.webhook_secret` en la Mac; permisos 600).
+   Si `WEBHOOK_URL` está vacío, es **dry-run**: solo registra.
+7. La primera ejecución solo guarda el estado inicial (sin avisos).
+
+El watcher **solo lee** de GitHub: no comenta, no aprueba, no mergea.
+
+## Por qué el modelo NO va dentro de un contenedor en Mac
+
+En macOS, Docker corre los contenedores dentro de una VM Linux. Esa VM **no tiene acceso a la GPU
+Metal** del chip M4, así que un modelo dentro de un contenedor (por ejemplo Ollama en Docker)
+correría solo en CPU: mucho más lento y gastando más energía. Por eso:
+
+- **El modelo corre en la Mac**, con aceleración Metal, usando **Docker Model Runner** (recomendado,
+  viene con Docker Desktop) u **Ollama nativo**.
+- **El watcher corre en un contenedor** y le habla al modelo por `host.docker.internal`.
+
+## Opción A: Docker Model Runner
+
+1. Instalá y abrí Docker Desktop (Apple Silicon).
+2. Activá Model Runner con acceso TCP desde el host:
+
+   ```bash
+   docker desktop enable model-runner --tcp 12434
+   # verificar
+   docker model status
+   ```
+
+   O desde la interfaz: **Settings → AI → Enable Docker Model Runner** y
+   **Enable host-side TCP support** (puerto 12434).
+   Desde un contenedor también se puede usar `http://model-runner.docker.internal/engines/v1`.
+3. Bajá el modelo (≈6,6 GB, cuantizado 4 bits):
+
+   ```bash
+   docker model pull ai/qwen3.5:9b
+   docker model ls
+   ```
+
+   ⚠️ No uses `ai/qwen3.5` sin tag ni `:latest`: ese tag apunta al 35B-A3B (~23 GB), que no entra en 16 GB.
+   Alternativa más liviana: `ai/qwen3.5:4b` (~3,4 GB).
+4. Probá la API:
+
+   ```bash
+   curl http://localhost:12434/engines/v1/models
+   ```
+
+En `.env`:
+
+```
+LLM_BASE_URL=http://host.docker.internal:12434/engines/v1
+LLM_MODEL=ai/qwen3.5:9b
+```
+
+## Opción B: Ollama nativo (alternativa)
+
+```bash
+brew install ollama
+brew services start ollama
+ollama pull qwen3.5:9b
+```
+
+En `.env`:
+
+```
+LLM_BASE_URL=http://host.docker.internal:11434/v1
+LLM_MODEL=qwen3.5:9b
+```
+
+Si Ollama solo escucha en 127.0.0.1 y el contenedor no llega, configuralo para escuchar en todas
+las interfaces (`OLLAMA_HOST=0.0.0.0`) pero **sin abrir el puerto al router**.
+
+## Puesta en marcha
+
+```bash
+cd ~/guachiman9-watcher
+cp .env.example .env
+mkdir -p data
+```
+
+1. Creá un token de GitHub (idealmente *fine-grained*, solo para `los-lloroncitos/guachiman9`) con
+   permisos de **lectura**: Contents, Pull requests, Checks, Actions, Metadata.
+   Pegalo en `.env` como `GH_TOKEN=...`.
+2. Dejá `WEBHOOK_URL=` vacío para probar en dry-run. Más adelante se completa con el endpoint
+   que despierte a Roger/Grok Bot.
+3. Construí la imagen:
+
+   ```bash
+   docker compose build
+   ```
+
+## Probar una vez
+
+```bash
+docker compose run --rm watcher --once
+```
+
+- Primera vez: `primera ejecucion: estado inicial guardado (...)`.
+- Siguientes sin cambios: `sin cambios (N PRs abiertos)`.
+- `--once` ignora `ACTIVE_HOURS`. `--dry-run` nunca envía webhook. `--reset-state` borra el estado.
+
+Ver eventos registrados:
+
+```bash
+cat data/events.jsonl
+```
+
+## Correr en segundo plano
+
+```bash
+docker compose up -d
+docker compose logs -f watcher
+```
+
+Para parar: `docker compose down`. El estado queda en `./data`.
+
+## Variables
+
+| Variable | Default | Qué hace |
+|---|---|---|
+| `GH_TOKEN` | – | Token de GitHub (solo lectura) |
+| `REPO` | `los-lloroncitos/guachiman9` | Repo a vigilar |
+| `WEBHOOK_URL` | vacío (dry-run) | Destino de los eventos accionables |
+| `WEBHOOK_SECRET` | vacío | Secreto para firmar el webhook (opcional si existe el archivo) |
+| `WEBHOOK_SECRET_FILE` | `/data/.webhook_secret` | Archivo con el secreto de firma |
+| `LLM_BASE_URL` | `http://host.docker.internal:12434/engines/v1` | API OpenAI-compatible del modelo local |
+| `LLM_MODEL` | `ai/qwen3.5:9b` | Nombre del modelo |
+| `LLM_ENABLED` | `true` | `false` = siempre resumen crudo |
+| `POLL_MINUTES` | `15` | Intervalo entre revisiones |
+| `ACTIVE_HOURS` | `09-24` | Horario en que revisa (hora local) |
+| `TZ_NAME` | `America/Argentina/Buenos_Aires` | Zona horaria |
+| `MERGED_LIMIT` | `20` | PRs mergeados recientes que revisa |
+| `CI_LOG_CHARS` | `4000` | Recorte del log de CI para el modelo |
+
+## Pruebas
+
+```bash
+python3 -m unittest -v test_watcher   # datos simulados, sin red
+```
+
+## Formato de evento (events.jsonl / webhook)
+
+```json
+{"ts": "2026-12-14T23:50:00+00:00", "repo": "los-lloroncitos/guachiman9", "pr": 240,
+ "title": "...", "url": "https://github.com/los-lloroncitos/guachiman9/pull/240",
+ "type": "ci_red", "detail": "CI paso a rojo: build-test",
+ "summary": "TestFoo falla: esperaba 3 y obtuvo 4...", "classification": "bloqueante",
+ "llm": true, "actionable": true}
+```
+
+## Webhook
+
+Probar el envío una vez (manda `{"events":[],"test":true}`, firmado):
+
+```bash
+docker compose run --rm watcher --test-webhook
+```
+
+## Servicio
+
+```bash
+docker compose up -d          # arranca en segundo plano (restart: unless-stopped)
+docker compose logs -f watcher
+docker compose ps
+docker compose down           # detener
+```
+---
+
+## Revisión nocturna (`nightly`)
+
+Un segundo servicio, con la misma imagen y el mismo volumen `./data` que el watcher, que corre **una vez por noche a las 03:00 ART**. Lee los PRs mergeados y los issues abiertos en las últimas 24 h de `los-lloroncitos/guachiman9` y deja un resumen en Markdown en `data/nightly/AAAA-MM-DD.md`: posibles bugs o riesgos de cada PR, labels sugeridos para cada issue nuevo (solo de los que ya existen en el repo) y posibles duplicados. Si hubo novedades, manda el resumen por el mismo webhook firmado que el watcher.
+
+### Cómo funciona
+
+```mermaid
+flowchart TD
+    A["Planificador: cada 30 s<br/>¿pasaron las 03:00 y falta la corrida de hoy?"] -->|sí| B["1. Recolectar con gh"]
+    A -->|no| A
+    B --> B1["PRs mergeados en 24 h<br/>título, descripción, archivos,<br/>+/- líneas, diff recortado a ~6000"]
+    B --> B2["Issues creados en 24 h"]
+    B --> B3["Issues abiertos + labels del repo"]
+    B1 --> C["2. Modelo local qwen3.5:9b<br/>una llamada por ítem"]
+    B2 --> D["Pre-filtro léxico<br/>Jaccard de palabras + difflib<br/>→ hasta 5 candidatos"]
+    B3 --> D
+    D --> C
+    C --> C1["Por PR: riesgos<br/>o «nada raro»"]
+    C --> C2["Por issue: labels sugeridos<br/>+ duplicados confirmados"]
+    C1 --> E["3. Resumen Markdown<br/>data/nightly/AAAA-MM-DD.md"]
+    C2 --> E
+    C -. "LLM caído" .-> E2["Lista cruda<br/>sin análisis"]
+    E2 --> E
+    E --> F{"¿Hubo PRs mergeados<br/>o issues nuevos?"}
+    F -->|sí| G["POST firmado al webhook<br/>nightly_summary"]
+    F -->|no| H["Solo el archivo"]
+```
+
+Algunas decisiones de diseño, útiles para entender el código (`nightly.py`):
+
+- **Una llamada al modelo por ítem.** Un modelo de 9B pierde calidad y mezcla hallazgos cuando el contexto es largo. Separado, cada respuesta es corta y se puede validar.
+- **Pre-filtro léxico antes del modelo.** Comparar un issue nuevo contra los ~30 abiertos en un solo prompt es mucho contexto para un modelo chico. Primero se mide el parecido de palabras (Jaccard) y de títulos (`difflib`), sin gastar inferencia, y al modelo solo se le pasan hasta 5 candidatos para que confirme.
+- **Validar lo que devuelve el modelo.** Solo se aceptan labels que existen en el repo y duplicados que estaban entre los candidatos: así un modelo chico no puede inventar labels ni números.
+- **Diff recortado por archivo.** Si el diff pasa de ~6000 caracteres, se omiten archivos enteros y se dice cuáles, en vez de cortar a mitad de un archivo.
+- **Planificador que se recupera.** En vez de dormir hasta las 03:00, cada 30 s mira si ya pasó la hora y falta la corrida de hoy. Si la Mac se durmió o el contenedor se reinició, corre apenas vuelve, y guarda la fecha en `data/nightly/.last_run` para no repetir. Si GitHub falla, reintenta a los 15 min.
+- **Degradación elegante.** Si el modelo no responde, el resumen sale igual como lista cruda.
+
+### Desplegar en la Mac mini
+
+Copiá `nightly.py`, `docker-compose.yml` y este README a `~/guachiman9-watcher` (sin pisar `.env` ni `data/`), y después:
+
+```bash
+cd ~/guachiman9-watcher && docker compose up -d --build
+docker compose run --rm nightly --once --dry-run
+docker compose logs -f nightly
+```
+
+La prueba escribe `data/nightly/AAAA-MM-DD.md` y muestra el resumen, sin mandar el webhook. Para mandarlo de verdad una vez: `docker compose run --rm nightly --once`.
+
+**La Mac no se tiene que dormir de noche**, si no la corrida de las 03:00 se atrasa hasta que despierte:
+
+```bash
+sudo pmset -a sleep 0        # nunca suspender el sistema
+pmset -g | grep -E ' sleep|disablesleep'
+```
+
+Si preferís no tocar `disablesleep`, alcanza con `sudo pmset -c sleep 0` (no dormir mientras está enchufada).
+
+### Opciones y variables
+
+| Opción / variable | Default | Qué hace |
+|---|---|---|
+| `--once` | – | Corre ahora, sin esperar el horario |
+| `--dry-run` | – | No envía el webhook |
+| `--since-hours N` | `24` | Ventana hacia atrás, en horas |
+| `--print` | – | Imprime el resumen al terminar |
+| `NIGHTLY_AT` | `03:00` | Hora local de la corrida |
+| `NIGHTLY_DIFF_CHARS` | `6000` | Recorte del diff por PR |
+| `NIGHTLY_LLM_TIMEOUT` | `300` | Segundos de espera por llamada al modelo |
+
+### Formato del webhook
+
+```json
+{"events": [{
+  "type": "nightly_summary",
+  "repo": "los-lloroncitos/guachiman9",
+  "date": "2026-12-15",
+  "summary_markdown": "# Revisión nocturna ...",
+  "counts": {"merged_prs": 3, "new_issues": 5, "open_issues": 30,
+             "possible_duplicates": 1, "prs_with_risks": 2, "llm_calls": 8},
+  "llm_used": true
+}]}
+```
+
+Misma firma que el watcher (`X-Watcher-Signature`, secreto en `data/.webhook_secret`). Si no hubo PRs mergeados ni issues nuevos, se escribe el archivo pero no se envía nada.
+
+### Pruebas
+
+```bash
+python3 -m unittest -v test_nightly   # datos simulados, sin red
+python3 -m unittest -v test_watcher
+```
+
+## Agente de issues (`agent`)
+
+Un agente de código que corre en Docker en la Mac mini. Toma issues de
+`los-lloroncitos/guachiman9` marcados con el label `agente`, los resuelve con
+**Aider** usando un modelo del **proxy de 4Geeks** (`llm.4geeks.ai`) y abre un PR
+en una rama `agente/<n>-<slug>`. Después vigila el CI de ese PR. La revisión
+humana la hace Tito.
+
+El código está en `agent/agent.py` y está pensado para leerse siguiendo el flujo:
+cada paso del ciclo es una función con el mismo nombre
+(`buscar_issue`, `preparar_rama`, `implementar`, `verificar`, `abrir_pr`, `vigilar_ci`).
+
+### Cómo funciona
+
+Cada issue avanza por **etapas**, y después de cada etapa se guarda un **checkpoint**
+en `data/agent/state/issue-<n>.json` (escritura atómica: primero un temporal, después se renombra).
+Si el contenedor se corta, la próxima corrida lee el checkpoint y **sigue desde la última etapa guardada**,
+reusando la rama `agente/<n>-<slug>` (local o la de GitHub) en vez de empezar de cero.
+
+```mermaid
+flowchart TD
+    A["buscar_issue: primero issues retomables<br/>(checkpoint sin terminar o failed sin PR),<br/>después nuevos con label agente"] --> B{"¿hay checkpoint<br/>retomable?"}
+    B -->|sí| R["retomar: checkout de la rama existente<br/>conserva cambios; si está limpia, actualiza con origin/main"]
+    B -->|no| C["claimed: label agente:en-curso"]
+    C --> D["cloned + branch_ready:<br/>rama agente/n-slug desde main"]
+    R --> E
+    D --> E{"¿aider_done?"}
+    E -->|no| F["implementar: Aider (--edit-format diff)<br/>+ saneamiento de rutas y espacios finales"]
+    E -->|sí| G
+    F -->|sin cambios| X["sin PR: comentario en el issue<br/>+ label agente:fallo"]
+    F -->|hay cambios| G["committed: commit WIP (--no-verify, sin .aider*)<br/>+ pushed: push inmediato del WIP"]
+    G --> H{"tests_run: go vet, go test,<br/>go build y smoke test"}
+    H -->|falla, hasta 2 arreglos| I["Aider corrige con --file<br/>(archivos del error y de la rama)"]
+    I -->|0 cambios| K
+    I -->|hay cambios| H
+    H -->|pasa| J["pr_opened: PR listo para revisión<br/>label agente:pr-abierto"]
+    H -->|sigue fallando| K["pr_opened: PR en BORRADOR indicando qué check falló,<br/>final del log y nombres de logs<br/>labels agente:fallo + agente:pr-abierto"]
+    T["corte: SIGTERM, timeout<br/>o error inesperado"] -.-> S["guardar checkpoint, commit y push del WIP,<br/>PR borrador si hay cambios"]
+    S --> K
+    J --> L{"ci_checked: vigilar_ci"}
+    K --> M["una persona revisa el PR borrador"]
+    L -->|verde| N["Tito revisa y Samuel mergea"]
+    L -->|rojo tras 2 intentos| K
+    L -->|rojo, hasta 2 intentos| O["Aider arregla el CI con --file y push"]
+    O --> L
+```
+
+Etapas del checkpoint, en orden: `claimed`, `cloned`, `branch_ready`, `aider_done`, `committed`,
+`tests_run` (con el resultado), `pushed`, `pr_opened` (con número y URL), `ci_checked`, `done`.
+El archivo guarda además la rama, la cantidad de intentos y el estado (`in_progress`, `done`, `failed`, `sin_cambios`).
+
+1. Cada `POLL_MINUTES` (15) dentro de `ACTIVE_HOURS` (hora de Buenos Aires), primero
+   revisa el CI de los PRs que ya abrió y después busca un issue.
+2. **Primero lo que quedó a medias.** Un issue con `agente:en-curso` y checkpoint sin terminar
+   es retomable, no está trabado. Retomar no cuenta para el límite diario.
+   Un issue `agente:en-curso` **sin** checkpoint se saltea (no sabemos desde dónde seguir).
+3. Toma **un solo issue por vez** y lo marca `agente:en-curso`.
+4. Clona o actualiza el repo en `data/agent/repo`, crea `agente/<n>-<slug>` desde el último `main`
+   y le pasa a Aider el título, la descripción y los comentarios del issue, más las convenciones.
+5. Después de cada corrida de Aider, sanea rutas nuevas sospechosas (por si el modelo mezcló prosa
+   con un nombre de archivo) y limpia espacios finales en archivos de texto sin bloquear nunca el flujo.
+   Apenas hay cambios, hace un commit WIP (`--no-verify`, excluyendo `.aider*` vía `.git/info/exclude`)
+   y lo **pushea**. Así, aunque se corte después, el trabajo ya está en GitHub.
+6. Verifica dentro del contenedor lo mismo que el CI: `go vet ./...`, `go test ./...`,
+   `go build ./cmd/client` y, si hay xvfb, el smoke test (`scripts/ci-smoke.sh`).
+   Si algo falla, le pasa a Aider la salida completa, el resumen del issue y `--file` con los archivos
+   del error y los tocados en la rama (hasta 2 veces; si un intento no cambia nada, corta y pasa a PR borrador).
+7. **Toda corrida real con cambios termina en un PR:**
+   - Todo bien: PR normal (listo para revisión) y label `agente:pr-abierto`.
+   - Tests/build/smoke en rojo después de los arreglos, timeout, corte o error: PR **en borrador**
+     cuyo cuerpo explica qué falló (final de la salida y nombres de los logs), con labels
+     `agente:fallo` y `agente:pr-abierto`, y un comentario en el issue con el link.
+   - Si ya hay un PR abierto para la rama, lo actualiza en vez de duplicarlo.
+   - Solo si Aider **no cambió ningún archivo** no hay PR: comenta el motivo en el issue y pone `agente:fallo`.
+8. Si llega SIGTERM (`docker stop`, `docker compose stop`) o Ctrl+C, guarda el checkpoint e intenta
+   subir el WIP y abrir el PR borrador antes de salir.
+9. Vigila el CI del PR con la API de Actions. Si queda en rojo, Aider intenta arreglarlo hasta 2 veces.
+   Si sigue en rojo, pasa el PR a borrador y pone `agente:fallo`.
+10. Al final de cada issue imprime un **resumen** (en pantalla y en el log principal): issue, etapas
+    completadas, URL del PR o motivo si no hay, y dónde están los logs.
+
+Los prompts y las respuestas de Aider quedan en `data/agent/logs/`, el estado general
+(issues del día, PRs vigilados) en `data/agent/state.json` y los checkpoints en `data/agent/state/`.
+El dry-run usa su propio checkpoint (`issue-<n>.dry.json`) para no confundir a una corrida real.
+
+### Decisiones de diseño y límites
+
+- **Un issue a la vez.** Es más fácil de seguir (para aprender y para depurar), no compite
+  por CPU/RAM con el watcher y el nightly en una Mac de 16 GB, y evita que dos ramas del
+  agente choquen entre sí.
+- **Topes de costo.** `MAX_ISSUES_PER_DAY` (3) limita cuántos issues arranca por día.
+  `ISSUE_TIMEOUT_MINUTES` (45) corta un issue que se cuelga; cada llamada a Aider tiene
+  además `AIDER_TIMEOUT_MINUTES` (15). Los reintentos están acotados: 2 arreglos locales
+  y 2 arreglos de CI.
+- **No reintenta solo lo que falló.** Un issue con `agente:fallo` se saltea hasta que alguien
+  saque ese label. Así un issue difícil no gasta tokens una y otra vez. Si el contenedor se
+  corta a mitad de un issue, al volver lo **retoma desde el checkpoint**; solo si no hay
+  checkpoint lo marca como fallido.
+- **Siempre algo para revisar.** El agente sube el trabajo apenas existe y, si la verificación
+  falla, igual abre el PR pero **en borrador**, explicando qué falló. Así nada queda solo en la Mac.
+- **Aider no commitea solo** (`--no-auto-commits`): el agente decide cuándo commitear. Hace commits
+  WIP apenas hay cambios y deja afuera los archivos que Aider crea (`.aider*`).
+- **Reglas de seguridad.** Nunca pushea a `main`, nunca hace force-push, solo trabaja y
+  pushea ramas con prefijo `agente/`, y nunca escribe secretos en logs ni comentarios
+  (los tapa antes). La clave del proxy se le pasa a Aider por variable de entorno, no como
+  argumento.
+- **El PR no se mergea solo.** Siempre lo revisa una persona.
+
+### Configuración (`.env`)
+
+```
+# Clave del proxy de 4Geeks
+OPENAI_API_KEY=
+# Modelo, con prefijo openai/ (ver --list-models)
+AGENT_MODEL=openai/<modelo>
+# Opcional: por defecto https://llm.4geeks.ai (se le agrega /v1 si falta)
+# OPENAI_API_BASE=https://llm.4geeks.ai
+```
+
+Opcionales: `MAX_ISSUES_PER_DAY` (3), `ISSUE_TIMEOUT_MINUTES` (45), `AIDER_TIMEOUT_MINUTES` (15),
+`MAX_FIX_ITERATIONS` (2), `MAX_CI_ATTEMPTS` (2), `AGENT_SMOKE` (true: corre el smoke test local),
+`AGENT_EDIT_FORMAT` (`diff` por defecto: usa bloques SEARCH/REPLACE en vez de `whole`).
+`POLL_MINUTES`, `ACTIVE_HOURS`, `TZ_NAME` y `REPO` se comparten con el watcher.
+
+**Token (`GH_TOKEN`)** fine-grained, solo para `los-lloroncitos/guachiman9`, con:
+Contents **Read and write**, Pull requests **Read and write**, Issues **Read and write**,
+Actions **Read** (y Metadata Read). El token actual del watcher es de solo lectura:
+hay que ampliarlo o usar uno nuevo. El push usa `gh` como credential helper de git.
+
+⚠️ Los tokens de 4Geeks son para mentoría: confirmá que se pueden usar para esto.
+
+### Desplegar en la Mac mini
+
+```bash
+cd ~/guachiman9-watcher
+docker compose up -d --build agent
+docker compose logs -f agent
+```
+
+Probar antes de dejarlo en loop:
+
+```bash
+cd ~/guachiman9-watcher
+# ver qué modelos ofrece el proxy y elegir AGENT_MODEL
+docker compose run --rm agent --list-models
+# trabajar un issue solo en local: sin push, sin PR, sin labels ni comentarios
+docker compose run --rm agent --issue N --dry-run
+# un ciclo real y salir
+docker compose run --rm agent --once
+# un issue real: retoma desde el checkpoint si quedó a medias
+docker compose run --rm agent --issue N
+# descartar el checkpoint y empezar ese issue de cero
+docker compose run --rm agent --issue N --restart
+```
+
+`--dry-run` deja la rama `agente/<n>-<slug>` y los commits en `data/agent/repo` para revisarlos,
+y al final imprime `DRY RUN: no se hizo push ni PR` junto con lo que hubiera hecho.
+
+Al terminar cualquier corrida, mirá el resumen al final de la salida o en el log:
+
+```bash
+tail -n 40 data/agent/logs/agente-$(date +%Y%m%d).log
+cat data/agent/state/issue-N.json
+```
+
+### Cómo marcan issues Roger o Tito
+
+Ponen el label **`agente`** en un issue abierto, chico y bien descripto. El agente lo toma
+en la próxima vuelta (hasta 15 minutos, en horario activo). Los demás labels los maneja él:
+
+| Label | Quién lo pone | Significa |
+|---|---|---|
+| `agente` | Roger o Tito | Este issue es para el agente |
+| `agente:en-curso` | el agente | Lo está desarrollando. Si hay checkpoint, la próxima corrida lo retoma |
+| `agente:pr-abierto` | el agente | Ya abrió un PR |
+| `agente:fallo` | el agente | No quedó listo. Si hubo cambios, hay un PR borrador para revisar; si no, un comentario con el motivo. Para reintentar, sacar este label |
+
+```bash
+gh issue edit N -R los-lloroncitos/guachiman9 --add-label agente
+```
+
+### Pruebas
+
+```bash
+cd agent && python3 -m unittest -v test_agent   # sin red: simula gh, git, go y aider
+cd .. && python3 -m unittest test_watcher
+```
+
+## Licencia
+
+MIT. Copyright (c) 2026 Samuel Ignacio Carmona Rodriguez. Ver [LICENSE](LICENSE).

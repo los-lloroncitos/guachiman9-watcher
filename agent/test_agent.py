@@ -1,0 +1,770 @@
+"""Tests del agente de issues. Sin red: simulamos gh, git, go y aider."""
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import agent  # noqa: E402
+
+
+def cp(args, rc=0, out="", err=""):
+    return subprocess.CompletedProcess(args, rc, out, err)
+
+
+class FakeWorld:
+    """Reemplaza agent.run: responde como gh/git/go/aider segun el comando."""
+
+    def __init__(self):
+        self.calls = []
+        self.issues = []
+        self.open_prs = []
+        self.test_results = [0]      # codigos de salida sucesivos de go test
+        self.vet_results = [0]       # codigos de salida sucesivos de go vet
+        self.vet_err = "cmd/client/screens/radio_banner.go:74:6: easeOutCubic redeclared"
+        self.aider_changes = True
+        self.aider_fix_changes = True
+        self.aider_calls = 0
+        self.dirty = None            # None => usa (aider_changes and not committed)
+        self.porcelain_override = None
+        self.merge_base_ok = True
+        self.merge_ok = True
+        self.branch = ""
+        self.committed = False
+        self.remote_branch = False
+        self.local_branch = False
+        self.ci_runs = []
+        self.pr_state = "OPEN"
+
+    def __call__(self, cmd, cwd=None, timeout=600, extra_env=None):
+        self.calls.append(list(cmd))
+        prog = cmd[0]
+        if prog == "gh":
+            return self.gh(cmd)
+        if prog == "git":
+            return self.git(cmd)
+        if prog == "aider":
+            self.aider_calls += 1
+            if self.aider_calls == 1:
+                self.dirty = bool(self.aider_changes)
+            else:
+                self.dirty = bool(self.aider_fix_changes)
+            return cp(cmd, 0, "Implemente el cambio.\nTokens: 1k")
+        if prog == "go":
+            if cmd[1] == "vet":
+                rc = self.vet_results.pop(0) if len(self.vet_results) > 1 else self.vet_results[0]
+                return cp(cmd, rc, "" if rc == 0 else self.vet_err)
+            if cmd[1] == "test":
+                rc = self.test_results.pop(0) if len(self.test_results) > 1 else self.test_results[0]
+                return cp(cmd, rc, "" if rc == 0 else "--- FAIL: TestX\n    x_test.go:3: esperaba 1")
+            return cp(cmd, 0, "")
+        return cp(cmd, 0, "")
+
+    def gh(self, cmd):
+        a = cmd[1:]
+        if a[:2] == ["issue", "list"]:
+            return cp(cmd, 0, json.dumps(self.issues))
+        if a[:2] == ["issue", "view"]:
+            n = int(a[2])
+            it = next(i for i in self.issues if i["number"] == n)
+            return cp(cmd, 0, json.dumps({**it, "body": "Hacer algo", "comments": []}))
+        if a[:2] == ["pr", "list"]:
+            return cp(cmd, 0, json.dumps(self.open_prs))
+        if a[:2] == ["label", "list"]:
+            return cp(cmd, 0, "[]")
+        if a[:2] == ["pr", "create"]:
+            return cp(cmd, 0, "https://github.com/los-lloroncitos/guachiman9/pull/300\n")
+        if a[:2] == ["pr", "view"]:
+            return cp(cmd, 0, json.dumps({"state": self.pr_state, "headRefOid": "abc123"}))
+        if a[0] == "api" and "/actions/runs" in a[1]:
+            return cp(cmd, 0, json.dumps({"workflow_runs": self.ci_runs}))
+        if a[:2] == ["run", "view"]:
+            return cp(cmd, 0, "--- FAIL: TestY\nError: boom")
+        return cp(cmd, 0, "")
+
+    def git(self, cmd):
+        a = cmd[1:]
+        if "clone" in a:  # el clone real lleva '-c credential.helper=...' antes de 'clone'
+            os.makedirs(os.path.join(a[-1], ".git"), exist_ok=True)
+            return cp(cmd)
+        if a[:2] == ["checkout", "-B"] or (len(a) > 2 and a[0] == "checkout" and "-B" in a):
+            self.branch = a[a.index("-B") + 1]
+            return cp(cmd)
+        if a[0] == "checkout" and len(a) == 2 and not a[1].startswith("--"):
+            self.branch = a[1]
+            return cp(cmd)
+        if a[0] == "show-ref":
+            return cp(cmd, 0 if self.local_branch else 1)
+        if a[:2] == ["ls-remote", "--exit-code"]:
+            return cp(cmd, 0 if self.remote_branch else 2)
+        if a[:2] == ["rev-parse", "--abbrev-ref"]:
+            return cp(cmd, 0, self.branch + "\n")
+        if a[0] == "rev-parse":
+            return cp(cmd, 0, "deadbeef\n")
+        if a[:2] == ["status", "--porcelain"]:
+            if self.porcelain_override is not None:
+                return cp(cmd, 0, self.porcelain_override)
+            is_dirty = (self.aider_changes and not self.committed) if self.dirty is None else self.dirty
+            return cp(cmd, 0, " M pkg/x.go\n" if is_dirty else "")
+        if a[:2] == ["rev-list", "--count"]:
+            return cp(cmd, 0, "1\n" if self.committed else "0\n")
+        if a[:3] == ["diff", "--cached", "--quiet"]:
+            is_dirty = (self.aider_changes and not self.committed) if self.dirty is None else self.dirty
+            return cp(cmd, 1 if is_dirty else 0)
+        if a[0] == "commit":
+            self.committed = True
+            self.dirty = False
+            return cp(cmd)
+        if a[:2] == ["merge-base", "--is-ancestor"]:
+            return cp(cmd, 0 if self.merge_base_ok else 1)
+        if a[0] == "merge" and "--abort" not in a:
+            return cp(cmd, 0 if self.merge_ok else 1, "", "" if self.merge_ok else "CONFLICT")
+        return cp(cmd)
+
+    def gh_calls(self, *prefix):
+        return [c for c in self.calls if c[0] == "gh" and c[1:1 + len(prefix)] == list(prefix)]
+
+    def git_calls(self, name):
+        return [c for c in self.calls if c[0] == "git" and len(c) > 1 and c[1] == name]
+
+
+def issue(n, labels, created="2026-12-01T00:00:00Z", title=None):
+    return {"number": n, "title": title or f"feat(audio): cosa {n}", "createdAt": created,
+            "labels": [{"name": l} for l in labels]}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.envp = mock.patch.dict(os.environ, {
+            "DATA_DIR": self.tmp.name, "AGENT_MODEL": "openai/test-model",
+            "OPENAI_API_KEY": "clave-secreta-de-prueba", "AGENT_SMOKE": "false",
+        })
+        self.envp.start()
+        self.cfg = agent.Config()
+        self.world = FakeWorld()
+        self.runp = mock.patch.object(agent, "run", self.world)
+        self.runp.start()
+
+    def tearDown(self):
+        self.runp.stop()
+        self.envp.stop()
+        self.tmp.cleanup()
+
+
+class TestHelpers(Base):
+    def test_api_base_con_y_sin_v1(self):
+        self.assertEqual(agent.normalize_api_base("https://llm.4geeks.ai"), "https://llm.4geeks.ai/v1")
+        self.assertEqual(agent.normalize_api_base("https://llm.4geeks.ai/"), "https://llm.4geeks.ai/v1")
+        self.assertEqual(agent.normalize_api_base("https://llm.4geeks.ai/v1"), "https://llm.4geeks.ai/v1")
+        self.assertEqual(agent.models_url("https://llm.4geeks.ai/v1/"), "https://llm.4geeks.ai/v1/models")
+
+    def test_slug_y_rama(self):
+        self.assertEqual(agent.branch_name(246, "feat(audio): buses Armas/Impactos y sliders"),
+                         "agente/246-buses-armas-impactos-y-sliders")
+        self.assertEqual(agent.branch_name(7, "¡Acción rápida!"), "agente/7-accion-rapida")
+
+    def test_seguridad_solo_ramas_agente(self):
+        for bad in ("main", "master", "roger/1-x", "agente/../main"):
+            with self.assertRaises(agent.SafetyError):
+                agent.assert_agent_branch(bad)
+        agent.assert_agent_branch("agente/1-x")
+
+    def test_push_nunca_force_ni_main(self):
+        with self.assertRaises(agent.SafetyError):
+            agent.push_rama(self.cfg, "main", dry_run=False)
+        agent.push_rama(self.cfg, "agente/5-x", dry_run=False)
+        pushes = self.world.git_calls("push")
+        self.assertEqual(len(pushes), 1)
+        self.assertNotIn("--force", pushes[0])
+        self.assertNotIn("-f", pushes[0])
+        self.assertEqual(pushes[0][-1], "refs/heads/agente/5-x:refs/heads/agente/5-x")
+
+    def test_redact_oculta_secretos(self):
+        with mock.patch.dict(os.environ, {"GH_TOKEN": "github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ123"}):
+            out = agent.redact("tok github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ123 key clave-secreta-de-prueba sk-abcdefghijklmnop1234")
+        self.assertNotIn("github_pat_", out)
+        self.assertNotIn("clave-secreta", out)
+        self.assertNotIn("sk-abcdef", out)
+
+    def test_pr_title(self):
+        self.assertEqual(agent.pr_title(issue(246, ["audio"], title="feat(audio): buses")), "feat(audio): buses (#246)")
+        self.assertEqual(agent.pr_title(issue(9, ["bug", "ui"], title="El HUD parpadea")), "fix(ui): El HUD parpadea (#9)")
+        self.assertEqual(agent.pr_title(issue(9, [], title="Algo (#9)")), "feat: Algo (#9)")
+
+    def test_horario_activo(self):
+        import datetime as dt
+        tz = self.cfg.tz
+        self.assertTrue(agent.in_active_hours(self.cfg, dt.datetime(2026, 12, 15, 10, tzinfo=tz)))
+        self.assertFalse(agent.in_active_hours(self.cfg, dt.datetime(2026, 12, 15, 3, tzinfo=tz)))
+
+
+class TestBuscarIssue(Base):
+    def test_filtra_por_labels_y_prs(self):
+        self.world.issues = [
+            issue(1, []),
+            issue(2, ["agente", "agente:en-curso"]),
+            issue(3, ["agente", "agente:pr-abierto"]),
+            issue(4, ["agente", "agente:fallo"]),
+            issue(5, ["agente"], created="2026-12-03T00:00:00Z"),
+            issue(6, ["agente"], created="2026-12-02T00:00:00Z"),
+            issue(7, ["agente"], created="2026-12-01T00:00:00Z"),
+        ]
+        self.world.open_prs = [{"number": 50, "headRefName": "agente/7-cosa"},
+                               {"number": 51, "headRefName": "roger/6-cosa"}]
+        chosen = agent.buscar_issue(self.cfg)
+        self.assertEqual(chosen["number"], 6)  # el mas viejo elegible
+
+    def test_sin_candidatos(self):
+        self.world.issues = [issue(1, ["bug"])]
+        self.assertIsNone(agent.buscar_issue(self.cfg))
+
+    def test_issue_puntual_sin_label(self):
+        self.world.issues = [issue(1, ["bug"]), issue(2, ["agente", "agente:fallo"])]
+        self.assertEqual(agent.buscar_issue(self.cfg, only=1)["number"], 1)
+        self.assertEqual(agent.buscar_issue(self.cfg, only=2)["number"], 2)
+
+
+class TestCiclo(Base):
+    def test_flujo_feliz_abre_pr(self):
+        self.world.issues = [issue(246, ["agente"], title="feat(audio): buses")]
+        agent.run_cycle(self.cfg)
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertIn("feat(audio): buses (#246)", creates[0])
+        self.assertEqual(creates[0][creates[0].index("--head") + 1], "agente/246-buses")
+        body = creates[0][creates[0].index("--body") + 1]
+        self.assertIn("Closes #246", body)
+        self.assertIn("agente local", body)
+        edits = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
+        self.assertTrue(any("--add-label agente:en-curso" in e for e in edits))
+        self.assertTrue(any("--add-label agente:pr-abierto" in e for e in edits))
+        state = agent.load_state(self.cfg)
+        self.assertEqual(state["watching"][0]["pr"], 300)
+        self.assertEqual(agent.issues_today(self.cfg, state), 1)
+        # commits con identidad del agente y sin push a main
+        for p in self.world.git_calls("push"):
+            self.assertNotIn("main", p[-1])
+
+    def test_dry_run_no_toca_github(self):
+        self.world.issues = [issue(246, ["agente"])]
+        agent.run_cycle(self.cfg, dry_run=True)
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        self.assertEqual(self.world.gh_calls("issue", "edit"), [])
+        self.assertEqual(self.world.git_calls("push"), [])
+        self.assertFalse(os.path.exists(self.cfg.state_path) and agent.load_state(self.cfg).get("days"))
+
+    def test_tests_fallan_y_aider_corrige(self):
+        self.world.issues = [issue(10, ["agente"])]
+        self.world.test_results = [1, 0]
+        agent.run_cycle(self.cfg)
+        aider = [c for c in self.world.calls if c[0] == "aider"]
+        self.assertEqual(len(aider), 2)  # implementacion + 1 fix
+        self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)
+
+    def test_falla_definitiva_abre_pr_borrador(self):
+        # Antes no habia PR si los tests fallaban; ahora queda un PR borrador para revisar.
+        self.world.issues = [issue(10, ["agente"])]
+        self.world.test_results = [1]
+        agent.run_cycle(self.cfg)
+        aider = [c for c in self.world.calls if c[0] == "aider"]
+        self.assertEqual(len(aider), 3)  # implementacion + 2 fixes
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--draft", creates[0])
+        body = creates[0][creates[0].index("--body") + 1]
+        self.assertIn("Trabajo incompleto", body)
+        self.assertIn("FAIL: TestX", body)
+        comments = self.world.gh_calls("issue", "comment")
+        self.assertEqual(len(comments), 1)
+        self.assertIn("borrador", comments[0][-1])
+        edits = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
+        self.assertTrue(any("--add-label agente:fallo" in e for e in edits))
+        self.assertTrue(any("--add-label agente:pr-abierto" in e for e in edits))
+        self.assertTrue(any("--remove-label agente:en-curso" in e for e in edits))
+
+    def test_aider_no_cambia_nada(self):
+        self.world.issues = [issue(10, ["agente"])]
+        self.world.aider_changes = False
+        agent.run_cycle(self.cfg)
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        self.assertIn("no modifico", self.world.gh_calls("issue", "comment")[0][-1])
+
+    def test_limite_diario(self):
+        self.world.issues = [issue(10, ["agente"])]
+        state = {"days": {agent.now_local(self.cfg).strftime("%Y-%m-%d"): 3}, "watching": []}
+        agent.save_state(self.cfg, state)
+        agent.run_cycle(self.cfg)
+        self.assertEqual([c for c in self.world.calls if c[0] == "aider"], [])
+
+    def test_recupera_issue_interrumpido(self):
+        agent.save_state(self.cfg, {"days": {}, "watching": [], "current": {"issue": 42}})
+        agent.run_cycle(self.cfg)
+        edits = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
+        self.assertTrue(any("42" in e and "agente:fallo" in e for e in edits))
+        self.assertIsNone(agent.load_state(self.cfg)["current"])
+
+
+class TestCI(Base):
+    def runs(self, *concls, status="completed"):
+        return [{"id": i, "workflow_id": i, "name": f"wf{i}", "status": status,
+                 "conclusion": c, "created_at": "2026", "run_attempt": 1} for i, c in enumerate(concls)]
+
+    def test_ci_state(self):
+        self.world.ci_runs = self.runs("success", "success")
+        self.assertEqual(agent.ci_state(self.cfg, "abc")[0], "success")
+        self.world.ci_runs = self.runs("success", "failure")
+        self.assertEqual(agent.ci_state(self.cfg, "abc")[0], "failure")
+        self.world.ci_runs = self.runs("success", None, status="in_progress")
+        self.assertEqual(agent.ci_state(self.cfg, "abc")[0], "pending")
+        self.world.ci_runs = []
+        self.assertEqual(agent.ci_state(self.cfg, "abc")[0], "none")
+
+    def test_ci_verde_deja_de_vigilar(self):
+        os.makedirs(self.cfg.repo_dir, exist_ok=True)
+        state = {"watching": [{"issue": 1, "pr": 300, "branch": "agente/1-x", "sha": "a", "ci_attempts": 0}]}
+        self.world.ci_runs = self.runs("success")
+        agent.vigilar_ci(self.cfg, state, dry_run=False)
+        self.assertEqual(state["watching"], [])
+
+    def test_ci_rojo_pide_arreglo(self):
+        os.makedirs(os.path.join(self.cfg.repo_dir, ".git"), exist_ok=True)
+        self.world.branch = "agente/1-x"
+        state = {"watching": [{"issue": 1, "pr": 300, "branch": "agente/1-x", "sha": "a", "ci_attempts": 0}]}
+        self.world.ci_runs = self.runs("failure")
+        agent.vigilar_ci(self.cfg, state, dry_run=False)
+        self.assertEqual(len([c for c in self.world.calls if c[0] == "aider"]), 1)
+        self.assertEqual(state["watching"][0]["ci_attempts"], 1)
+        self.assertEqual(len(self.world.git_calls("push")), 1)
+
+    def test_ci_rojo_agota_intentos(self):
+        state = {"watching": [{"issue": 1, "pr": 300, "branch": "agente/1-x", "sha": "a", "ci_attempts": 2}]}
+        self.world.ci_runs = self.runs("failure")
+        agent.vigilar_ci(self.cfg, state, dry_run=False)
+        self.assertEqual([c for c in self.world.calls if c[0] == "aider"], [])
+        self.assertEqual(state["watching"], [])
+
+    def test_pr_cerrado_deja_de_vigilar(self):
+        self.world.pr_state = "MERGED"
+        state = {"watching": [{"issue": 1, "pr": 300, "branch": "agente/1-x", "sha": "a", "ci_attempts": 0}]}
+        agent.vigilar_ci(self.cfg, state, dry_run=False)
+        self.assertEqual(state["watching"], [])
+
+
+class TestAiderCmd(Base):
+    def test_flags_y_sin_clave_en_argumentos(self):
+        cmd = agent.aider_cmd(self.cfg, "/tmp/m.md")
+        for flag in ("--yes-always", "--no-auto-commits", "--message-file", "--openai-api-base"):
+            self.assertIn(flag, cmd)
+        self.assertEqual(cmd[cmd.index("--openai-api-base") + 1], "https://llm.4geeks.ai/v1")
+        self.assertNotIn("clave-secreta-de-prueba", " ".join(cmd))
+
+
+class TestCheckpoints(Base):
+    def leer(self, n, dry=False):
+        return agent.load_checkpoint(self.cfg, n, dry)
+
+    def test_guardar_y_cargar_checkpoint_atomico(self):
+        cp = agent.new_checkpoint(self.cfg, {"number": 203, "title": "algo"})
+        agent.mark_stage(self.cfg, cp, "claimed")
+        agent.mark_stage(self.cfg, cp, "branch_ready", branch="agente/203-algo")
+        loaded = self.leer(203)
+        self.assertEqual(loaded["issue"], 203)
+        self.assertEqual(loaded["branch"], "agente/203-algo")
+        self.assertIn("claimed", loaded["stages"])
+        self.assertIn("branch_ready", loaded["stages"])
+        self.assertEqual(agent.ultima_etapa(loaded), "branch_ready")
+        # no quedan temporales de la escritura atomica
+        self.assertEqual([f for f in os.listdir(agent.checkpoints_dir(self.cfg)) if f.endswith(".tmp")], [])
+        # dry-run usa otro archivo
+        self.assertIsNone(self.leer(203, dry=True))
+
+    def test_checkpoint_corrupto_no_rompe(self):
+        os.makedirs(agent.checkpoints_dir(self.cfg), exist_ok=True)
+        with open(agent.checkpoint_path(self.cfg, 5), "w") as f:
+            f.write("{roto")
+        self.assertIsNone(agent.load_checkpoint(self.cfg, 5))
+
+    def test_flujo_feliz_guarda_todas_las_etapas(self):
+        self.world.issues = [issue(246, ["agente"])]
+        agent.run_cycle(self.cfg)
+        cp = self.leer(246)
+        for s in ("claimed", "cloned", "branch_ready", "aider_done", "committed", "tests_run",
+                  "pushed", "pr_opened", "done"):
+            self.assertIn(s, cp["stages"])
+        self.assertEqual(cp["status"], "done")
+        self.assertEqual(cp["pr"]["number"], 300)
+        self.assertEqual(cp["attempts"], 1)
+
+    def test_wip_se_sube_antes_de_verificar(self):
+        self.world.issues = [issue(246, ["agente"])]
+        agent.run_cycle(self.cfg)
+        nombres = [(c[0], c[1] if len(c) > 1 else "") for c in self.world.calls]
+        primer_push = next(i for i, c in enumerate(self.world.calls) if c[:2] == ["git", "push"])
+        primer_test = next(i for i, c in enumerate(self.world.calls) if c[:2] == ["go", "test"])
+        self.assertLess(primer_push, primer_test)
+
+
+class TestResume(Base):
+    def checkpoint(self, n, stages, **extra):
+        cp = agent.new_checkpoint(self.cfg, {"number": n, "title": f"feat(audio): cosa {n}"})
+        cp["branch"] = f"agente/{n}-cosa-{n}"
+        cp["attempts"] = 1
+        for s in stages:
+            cp["stages"][s] = "2026-12-15T10:00:00-03:00"
+        cp.update(extra)
+        agent.save_checkpoint(self.cfg, cp)
+        return cp
+
+    def test_retoma_sin_volver_a_llamar_a_aider(self):
+        self.world.issues = [issue(10, ["agente", "agente:en-curso"])]
+        self.checkpoint(10, ["claimed", "cloned", "branch_ready", "aider_done", "committed"])
+        self.world.local_branch = True
+        self.world.committed = True
+        agent.run_cycle(self.cfg)
+        self.assertEqual([c for c in self.world.calls if c[0] == "aider"], [])
+        self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)
+        # no descarta la rama local
+        self.assertFalse(any(c[:3] == ["git", "reset", "--hard"] for c in self.world.calls))
+        cp = agent.load_checkpoint(self.cfg, 10)
+        self.assertEqual(cp["attempts"], 2)
+        self.assertEqual(cp["status"], "done")
+
+    def test_retoma_usa_rama_remota_si_no_hay_local(self):
+        self.world.issues = [issue(10, ["agente", "agente:en-curso"])]
+        self.checkpoint(10, ["claimed", "cloned", "branch_ready", "aider_done", "committed", "pushed"])
+        self.world.remote_branch = True
+        self.world.committed = True
+        agent.run_cycle(self.cfg)
+        self.assertTrue(any(c[:2] == ["git", "checkout"] and "origin/agente/10-cosa-10" in c for c in self.world.calls))
+        self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)
+
+    def test_en_curso_sin_checkpoint_sigue_salteado(self):
+        self.world.issues = [issue(10, ["agente", "agente:en-curso"])]
+        agent.run_cycle(self.cfg)
+        self.assertEqual([c for c in self.world.calls if c[0] == "aider"], [])
+
+    def test_restart_descarta_checkpoint(self):
+        self.world.issues = [issue(10, ["agente", "agente:en-curso"])]
+        self.checkpoint(10, ["claimed", "cloned", "branch_ready", "aider_done", "committed"])
+        agent.run_cycle(self.cfg, only=10, restart=True)
+        self.assertEqual(len([c for c in self.world.calls if c[0] == "aider"]), 1)
+        self.assertEqual(agent.load_checkpoint(self.cfg, 10)["attempts"], 1)
+
+    def test_interrumpido_con_checkpoint_no_se_marca_fallido(self):
+        agent.save_state(self.cfg, {"days": {}, "watching": [], "current": {"issue": 10}})
+        self.checkpoint(10, ["claimed", "cloned", "branch_ready"])
+        self.world.issues = [issue(10, ["agente", "agente:en-curso"])]
+        agent.run_cycle(self.cfg)
+        edits = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
+        self.assertFalse(any("--add-label agente:fallo" in e for e in edits))
+        self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)  # retomo y termino
+
+    def test_pr_existente_se_actualiza_sin_duplicar(self):
+        self.world.issues = [issue(10, ["agente"])]
+        self.world.open_prs = [{"number": 250, "url": "https://github.com/x/pull/250",
+                                "headRefName": "agente/10-cosa-10", "isDraft": True}]
+        # con --issue y restart se ignora el PR abierto previo en la busqueda, pero no se duplica
+        agent.run_cycle(self.cfg, only=10, restart=True)
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        edits = self.world.gh_calls("pr", "edit")
+        self.assertEqual(len(edits), 1)
+        self.assertIn("250", edits[0])
+        self.assertEqual(len(self.world.gh_calls("pr", "ready")), 1)  # de borrador a listo
+
+
+class TestFallas(Base):
+    def test_sin_cambios_no_abre_pr(self):
+        self.world.issues = [issue(10, ["agente"])]
+        self.world.aider_changes = False
+        agent.run_cycle(self.cfg)
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        self.assertEqual(self.world.git_calls("push"), [])
+        self.assertEqual(agent.load_checkpoint(self.cfg, 10)["status"], "sin_cambios")
+
+    def test_timeout_con_cambios_deja_pr_borrador(self):
+        self.world.issues = [issue(10, ["agente"])]
+        original = self.world
+
+        def verificar_timeout(cfg, deadline):
+            raise agent.AgentError("se agoto el tiempo maximo por issue")
+        with mock.patch.object(agent, "verificar", verificar_timeout):
+            agent.run_cycle(self.cfg)
+        creates = original.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--draft", creates[0])
+        self.assertIn("agoto el tiempo", creates[0][creates[0].index("--body") + 1])
+
+    def test_sigterm_guarda_checkpoint_y_abre_borrador(self):
+        self.world.issues = [issue(10, ["agente"])]
+
+        def verificar_corte(cfg, deadline):
+            raise agent.Interrupted(15)
+        with mock.patch.object(agent, "verificar", verificar_corte):
+            agent.run_cycle(self.cfg)
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--draft", creates[0])
+        cp = agent.load_checkpoint(self.cfg, 10)
+        self.assertIn("committed", cp["stages"])
+        self.assertIn("SIGTERM", cp["interrupted"])
+
+    def test_ci_rojo_agotado_pasa_a_borrador(self):
+        state = {"watching": [{"issue": 1, "pr": 300, "branch": "agente/1-x", "sha": "a", "ci_attempts": 2}]}
+        self.world.ci_runs = [{"id": 1, "workflow_id": 1, "name": "wf", "status": "completed",
+                               "conclusion": "failure", "created_at": "2026", "run_attempt": 1}]
+        agent.vigilar_ci(self.cfg, state, dry_run=False)
+        undo = [c for c in self.world.gh_calls("pr", "ready") if "--undo" in c]
+        self.assertEqual(len(undo), 1)
+
+
+class TestDryRunYResumen(Base):
+    def correr_main(self, *args):
+        import io
+        import contextlib
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = agent.main(list(args))
+        return rc, buf.getvalue()
+
+    def test_dry_run_avisa_al_final(self):
+        self.world.issues = [issue(203, ["agente"])]
+        rc, out = self.correr_main("--issue", "203", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("DRY RUN: no se hizo push ni PR", out)
+        self.assertIn("hubiera hecho push de agente/203-cosa-203", out)
+        self.assertIn("RESUMEN issue #203", out)
+        self.assertIn("modo DRY-RUN", out)
+        self.assertEqual(self.world.git_calls("push"), [])
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        self.assertIsNone(agent.load_checkpoint(self.cfg, 203))  # no pisa el checkpoint real
+        self.assertIsNotNone(agent.load_checkpoint(self.cfg, 203, dry_run=True))
+
+    def test_dry_run_sin_issue_tambien_avisa(self):
+        self.world.issues = []
+        rc, out = self.correr_main("--dry-run")
+        self.assertIn("DRY RUN: no se hizo push ni PR", out)
+
+    def test_resumen_final_en_corrida_real(self):
+        self.world.issues = [issue(10, ["agente"])]
+        rc, out = self.correr_main("--issue", "10")
+        self.assertEqual(rc, 0)
+        self.assertIn("RESUMEN issue #10", out)
+        self.assertIn("https://github.com/los-lloroncitos/guachiman9/pull/300", out)
+        self.assertIn("etapas completadas:", out)
+        self.assertNotIn("DRY RUN", out)
+        with open(os.path.join(self.cfg.logs_dir, f"agente-{agent.now_local(self.cfg).strftime('%Y%m%d')}.log")) as f:
+            self.assertIn("RESUMEN issue #10", f.read())
+
+
+class TestArreglosReales(Base):
+    def test_aider_cmd_usa_edit_format_diff_y_pasa_files(self):
+        files = [f"pkg/f{i}.go" for i in range(20)] + ["pkg/f0.go"]
+        cmd = agent.aider_cmd(self.cfg, "/tmp/m.md", files=files)
+        self.assertIn("--edit-format", cmd)
+        self.assertEqual(cmd[cmd.index("--edit-format") + 1], "diff")
+        self.assertIn("--no-show-model-warnings", cmd)
+        self.assertIn("--no-gitignore", cmd)
+        passed = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--file"]
+        self.assertEqual(len(passed), 15)  # deduplicado y topeado en 15
+        self.assertEqual(passed[0], "pkg/f0.go")
+
+    def test_limpia_espacios_finales_en_texto_y_no_toca_binarios(self):
+        os.makedirs(self.cfg.repo_dir, exist_ok=True)
+        readme = os.path.join(self.cfg.repo_dir, "README.md")
+        with open(readme, "w", encoding="utf-8", newline="") as f:
+            f.write("linea uno   \nlinea dos\t\t\r\n- item  \n")
+        img = os.path.join(self.cfg.repo_dir, "sprite.png")
+        raw_bin = b"\x89PNG\r\n\x1a\n\x00\x00trailing   \n"
+        with open(img, "wb") as f:
+            f.write(raw_bin)
+        limpiados = agent.limpiar_espacios_finales(self.cfg, ["README.md", "sprite.png", "no-existe.txt"])
+        self.assertEqual(limpiados, ["README.md"])
+        with open(readme, "r", encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), "linea uno\nlinea dos\r\n- item\n")
+        with open(img, "rb") as f:
+            self.assertEqual(f.read(), raw_bin)
+
+    def test_ensure_git_exclude_agrega_aider_sin_duplicar(self):
+        os.makedirs(os.path.join(self.cfg.repo_dir, ".git"), exist_ok=True)
+        agent.ensure_git_exclude(self.cfg)
+        agent.ensure_git_exclude(self.cfg)
+        exclude = os.path.join(self.cfg.repo_dir, ".git", "info", "exclude")
+        with open(exclude, encoding="utf-8") as f:
+            lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+        self.assertIn(".aider*", lines)
+        self.assertIn(".aider.chat.history.md", lines)
+        self.assertIn(".aider.tags.cache.v4/", lines)
+        self.assertEqual(lines.count(".aider*"), 1)
+
+    def test_commit_usa_no_verify_y_excluye_aider(self):
+        self.world.branch = "agente/1-x"
+        self.assertTrue(agent.commit_cambios(self.cfg, "agente/1-x", "wip"))
+        commits = self.world.git_calls("commit")
+        self.assertEqual(len(commits), 1)
+        self.assertIn("--no-verify", commits[0])
+        adds = self.world.git_calls("add")
+        self.assertIn(":(exclude).aider*", adds[0])
+
+    def test_es_ruta_sospechosa_y_recuperar_ruta_destino(self):
+        os.makedirs(os.path.join(self.cfg.repo_dir, "cmd"), exist_ok=True)
+        bogus = "Let's produce the file listing.cmd/client/screens/radio_banner.go"
+        self.assertTrue(agent.es_ruta_sospechosa(bogus))
+        self.assertEqual(agent.recuperar_ruta_destino(bogus, self.cfg.repo_dir),
+                         "cmd/client/screens/radio_banner.go")
+        self.assertFalse(agent.es_ruta_sospechosa("cmd/client/screens/radio_banner.go"))
+        self.assertTrue(agent.es_ruta_sospechosa("../afuera.go"))
+
+    def test_sanear_archivos_sospechosos_mueve_y_limpia_dirs(self):
+        os.makedirs(os.path.join(self.cfg.repo_dir, "cmd", "client", "screens"), exist_ok=True)
+        bogus_rel = "Let's produce the file listing.cmd/client/screens/radio_banner.go"
+        bogus_full = os.path.join(self.cfg.repo_dir, bogus_rel)
+        os.makedirs(os.path.dirname(bogus_full), exist_ok=True)
+        with open(bogus_full, "w", encoding="utf-8") as f:
+            f.write("package screens\n")
+        self.world.porcelain_override = f'?? "{bogus_rel}"\n'
+        acciones = agent.sanear_archivos_sospechosos(self.cfg)
+        self.assertEqual(len(acciones), 1)
+        self.assertIn("movi el contenido", acciones[0])
+        self.assertFalse(os.path.exists(bogus_full))
+        self.assertFalse(os.path.exists(os.path.join(self.cfg.repo_dir, "Let's produce the file listing.cmd")))
+        dest = os.path.join(self.cfg.repo_dir, "cmd", "client", "screens", "radio_banner.go")
+        self.assertTrue(os.path.isfile(dest))
+        with open(dest, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "package screens\n")
+
+    def test_sanear_archivos_sospechosos_borra_si_destino_ya_existe(self):
+        dest = os.path.join(self.cfg.repo_dir, "cmd", "client", "screens", "radio_banner.go")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write("// real\n")
+        bogus_rel = "Let's produce the file listing.cmd/client/screens/radio_banner.go"
+        bogus_full = os.path.join(self.cfg.repo_dir, bogus_rel)
+        os.makedirs(os.path.dirname(bogus_full), exist_ok=True)
+        with open(bogus_full, "w", encoding="utf-8") as f:
+            f.write("// duplicado\n")
+        self.world.porcelain_override = f'?? "{bogus_rel}"\n'
+        acciones = agent.sanear_archivos_sospechosos(self.cfg)
+        self.assertEqual(len(acciones), 1)
+        self.assertIn("borre archivo", acciones[0])
+        self.assertFalse(os.path.exists(bogus_full))
+        with open(dest, encoding="utf-8") as f:
+            self.assertEqual(f.read(), "// real\n")
+
+    def test_fix_prompt_incluye_contexto_y_pasa_files_a_aider(self):
+        target = os.path.join(self.cfg.repo_dir, "cmd", "client", "screens", "radio_banner.go")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write("package screens\n")
+        self.world.issues = [issue(203, ["agente"], title="feat(ui): aviso")]
+        self.world.vet_results = [1, 0]
+        agent.run_cycle(self.cfg)
+        aider_calls = [c for c in self.world.calls if c[0] == "aider"]
+        self.assertEqual(len(aider_calls), 2)  # implementacion + fix-1
+        fix_cmd = aider_calls[1]
+        self.assertIn("--file", fix_cmd)
+        self.assertIn("cmd/client/screens/radio_banner.go", fix_cmd)
+        msg_file = fix_cmd[fix_cmd.index("--message-file") + 1]
+        with open(msg_file, encoding="utf-8") as f:
+            prompt = f.read()
+        self.assertIn("go vet ./...", prompt)
+        self.assertIn("easeOutCubic redeclared", prompt)
+        self.assertIn("Hacer algo", prompt)
+        self.assertIn("cmd/client/screens/radio_banner.go", prompt)
+
+    def test_fix_sin_cambios_corta_reintentos_y_abre_borrador(self):
+        self.world.issues = [issue(203, ["agente"])]
+        self.world.vet_results = [1]
+        self.world.aider_fix_changes = False
+        agent.run_cycle(self.cfg)
+        aider_calls = [c for c in self.world.calls if c[0] == "aider"]
+        self.assertEqual(len(aider_calls), 2)  # implementacion + fix-1 (no gasta fix-2)
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertIn("--draft", creates[0])
+        body = creates[0][creates[0].index("--body") + 1]
+        self.assertIn("Paso que fallo: `go vet ./...`", body)
+        self.assertNotIn("Verificado en el contenedor del agente: `go vet ./...`", body)
+
+    def test_ensure_clone_config_idempotente_en_repo_git_real(self):
+        # Usamos git real (sin FakeWorld) para comprobar que correr ensure_clone varias veces
+        # no falla con 'credential.helper has multiple values'.
+        self.runp.stop()
+        try:
+            os.makedirs(self.cfg.repo_dir, exist_ok=True)
+            subprocess.run(["git", "init", "-q"], cwd=self.cfg.repo_dir, check=True)
+            subprocess.run(["git", "remote", "add", "origin", "https://github.com/x/y.git"],
+                           cwd=self.cfg.repo_dir, check=True)
+            agent.ensure_clone(self.cfg)
+            agent.ensure_clone(self.cfg)
+            agent.ensure_clone(self.cfg)
+            res = subprocess.run(["git", "config", "--get-all", "credential.helper"],
+                                 cwd=self.cfg.repo_dir, text=True, capture_output=True, check=True)
+            self.assertEqual(res.stdout.splitlines(), ["", "!gh auth git-credential"])
+        finally:
+            self.runp.start()
+
+    def test_retoma_rama_limpia_actualiza_con_origin_main(self):
+        self.world.local_branch = True
+        self.world.committed = True
+        self.world.dirty = False
+        self.world.merge_base_ok = False
+        self.world.merge_ok = True
+        agent.preparar_rama(self.cfg, issue(10, ["agente"]), resume=True, saved_branch="agente/10-cosa-10")
+        merges = self.world.git_calls("merge")
+        self.assertEqual(len(merges), 1)
+        self.assertIn("origin/main", merges[0])
+
+    def test_retoma_rama_conflicto_merge_aborta_y_sigue(self):
+        self.world.local_branch = True
+        self.world.committed = True
+        self.world.dirty = False
+        self.world.merge_base_ok = False
+        self.world.merge_ok = False
+        branch = agent.preparar_rama(self.cfg, issue(10, ["agente"]), resume=True, saved_branch="agente/10-cosa-10")
+        self.assertEqual(branch, "agente/10-cosa-10")
+        merges = self.world.git_calls("merge")
+        self.assertEqual(len(merges), 2)
+        self.assertIn("--abort", merges[1])
+
+    def test_retoma_checkpoint_failed_sin_pr_como_195(self):
+        # Simula exactamente el checkpoint trabado de #195: status=failed, aider_done, sin done ni PR.
+        cp = agent.new_checkpoint(self.cfg, {"number": 195, "title": "enhancement(audio): feature flags"})
+        cp["branch"] = "agente/195-enhancement-audio-feature-flags"
+        cp["status"] = "failed"
+        cp["failure_reason"] = "el diff contiene errores de formato"
+        cp["stages"] = {
+            "claimed": "2026-12-16T11:41:48-03:00",
+            "cloned": "2026-12-16T11:41:50-03:00",
+            "branch_ready": "2026-12-16T11:41:50-03:00",
+            "aider_done": "2026-12-16T11:45:09-03:00",
+        }
+        agent.save_checkpoint(self.cfg, cp)
+        self.assertTrue(agent.es_retomable(self.cfg, 195))
+
+        # Un checkpoint en 'failed' que YA tiene PR y 'done' (como #203) NO es retomable.
+        cp203 = agent.new_checkpoint(self.cfg, {"number": 203, "title": "otro"})
+        cp203["status"] = "failed"
+        cp203["stages"] = {"claimed": "t", "done": "t"}
+        cp203["pr"] = {"number": 252, "url": "https://github.com/x/pull/252", "draft": True}
+        agent.save_checkpoint(self.cfg, cp203)
+        self.assertFalse(agent.es_retomable(self.cfg, 203))
+
+        # Corremos --issue 195: retoma sin volver a llamar a Aider, commitea, verifica y abre PR.
+        self.world.issues = [issue(195, ["agente", "agente:en-curso"], title="enhancement(audio): feature flags")]
+        self.world.local_branch = True
+        self.world.committed = False
+        self.world.dirty = True
+        agent.run_cycle(self.cfg, only=195)
+        self.assertEqual([c for c in self.world.calls if c[0] == "aider"], [])
+        self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)
+        final_cp = agent.load_checkpoint(self.cfg, 195)
+        self.assertEqual(final_cp["status"], "done")
+        self.assertIn("pr_opened", final_cp["stages"])
+
+
+if __name__ == "__main__":
+    unittest.main()
