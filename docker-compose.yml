@@ -84,6 +84,7 @@ services:
       MAX_ISSUES_PER_DAY: ${MAX_ISSUES_PER_DAY:-3}
       MAX_OPEN_PRS: ${MAX_OPEN_PRS:-5}
       AGENT_COMMENTS: ${AGENT_COMMENTS:-false}
+      AGENT_KNOWN_ENV_FAILURES: ${AGENT_KNOWN_ENV_FAILURES:-TestHeadlessDemoFinishes}
       ISSUE_TIMEOUT_MINUTES: ${ISSUE_TIMEOUT_MINUTES:-45}
     volumes:
       - ./data:/data

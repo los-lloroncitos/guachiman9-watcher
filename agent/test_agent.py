@@ -980,5 +980,139 @@ class TestRevisionTito(Base):
         self.assertEqual(self.world.gh_calls("issue", "comment"), [])
 
 
+
+class TestRevisionTitoR3(Base):
+    """Tests para la ronda 3 de mejoras (revision de Tito sobre PR #287)."""
+
+    def test_resumen_invalido_o_codigo_cae_al_issue(self):
+        it = {
+            "number": 195,
+            "title": "enhancement(audio): feature flags para la música",
+            "body": "Permite apagar la radio o temas sueltos mediante flags.json y G9_FLAGS.\n\n## Criterios\n- algo",
+            "labels": [{"name": "audio"}],
+        }
+        # Caso real del PR #287: codigo Go crudo en vez de prosa.
+        raw_code = 'dir := t.TempDir()\nrosterPath := filepath.Join(dir, "roster.json")\nfunc TestX(t *testing.T) {\n}\n'
+        self.assertFalse(agent.es_resumen_valido(raw_code))
+        self.assertFalse(agent.es_resumen_valido("<<<<<<< SEARCH\nfoo\n=======\nbar\n>>>>>>> REPLACE"))
+        self.assertFalse(agent.es_resumen_valido("Summarizer unexpectedly failed\n" + "`" * 3 + "go\nfunc a() {}\n" + "`" * 3))
+        self.assertTrue(agent.es_resumen_valido("Agregue los flags de musica y los cablee en cmd/client/audio."))
+
+        res = agent.summarize_aider(raw_code, it)
+        self.assertIn("Implementa #195", res)
+        self.assertNotIn("t.TempDir()", res)
+
+        body = agent.pr_body(self.cfg, it, raw_code, "agente/195-musica")
+        self.assertIn("Permite apagar la radio", body)
+        self.assertNotIn("dir := t.TempDir()", body)
+
+    def test_known_env_failure_no_manda_a_borrador_y_anota_en_pr(self):
+        self.world.issues = [issue(195, ["agente"])]
+        # Ambos intentos de go test fallan SOLO con TestHeadlessDemoFinishes (entorno contenedor).
+        self.world.test_results = [1, 1]
+        orig_call = self.world.__call__
+
+        def custom_call(cmd, cwd=None, timeout=600, extra_env=None):
+            if cmd[0] == "go" and len(cmd) > 1 and cmd[1] == "test":
+                return cp(cmd, 1, "--- FAIL: TestHeadlessDemoFinishes (0.10s)\n    exit status 3\nFAIL\tgithub.com/SamuelCarmona83/guachiman9/cmd/client/screens\t0.2s")
+            return orig_call(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        with mock.patch.object(agent, "run", side_effect=custom_call):
+            agent.run_cycle(self.cfg)
+        creates = self.world.gh_calls("pr", "create")
+        self.assertEqual(len(creates), 1)
+        self.assertNotIn("--draft", creates[0])
+        body = creates[0][creates[0].index("--body") + 1]
+        self.assertIn("TestHeadlessDemoFinishes", body)
+        self.assertIn("CI de GitHub decide", body)
+
+    def test_known_env_failure_mas_otro_test_real_si_falla(self):
+        out = (
+            "--- FAIL: TestHeadlessDemoFinishes (0.10s)\n"
+            "--- FAIL: TestRealBug (0.01s)\n"
+            "FAIL\tgithub.com/SamuelCarmona83/guachiman9/cmd/client/screens\t0.2s"
+        )
+        self.assertEqual(agent._solo_fallos_conocidos_de_entorno(self.cfg, out), [])
+
+    def test_gofmt_en_postprocesar_y_verificar(self):
+        os.makedirs(os.path.join(self.cfg.repo_dir, "pkg/audio"), exist_ok=True)
+        go_path = os.path.join(self.cfg.repo_dir, "pkg/audio/m.go")
+        with open(go_path, "w", encoding="utf-8") as f:
+            f.write("package audio\nfunc A(){}\n")
+        self.world.porcelain_override = " M pkg/audio/m.go\n"
+
+        agent.formatear_go(self.cfg)
+        gofmt_w = [c for c in self.world.calls if c[0] == "gofmt" and "-w" in c]
+        self.assertEqual(len(gofmt_w), 1)
+        self.assertIn("pkg/audio/m.go", gofmt_w[0])
+
+        # Si gofmt -l reporta un archivo sin formatear, verificar debe fallar.
+        orig_call = self.world.__call__
+
+        def fail_gofmt(cmd, cwd=None, timeout=600, extra_env=None):
+            if cmd[0] == "gofmt" and "-l" in cmd:
+                return cp(cmd, 0, "pkg/audio/m.go\n")
+            return orig_call(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        with mock.patch.object(agent, "run", side_effect=fail_gofmt):
+            ok, out = agent.verificar(self.cfg, agent.Deadline(5))
+        self.assertFalse(ok)
+        self.assertIn("gofmt -l", out)
+        self.assertIn("pkg/audio/m.go", out)
+
+    def test_build_prompt_sugiere_cableado_por_area(self):
+        it_audio = issue(195, ["audio"], title="enhancement(audio): feature flags para la música")
+        p_audio = agent.build_prompt(self.cfg, it_audio)
+        self.assertIn("Wiring requirement", p_audio)
+        self.assertIn("cmd/client/audio", p_audio)
+
+        it_ui = issue(203, ["ui"], title="feat(ui): cartel de radio")
+        p_ui = agent.build_prompt(self.cfg, it_ui)
+        self.assertIn("cmd/client/screens", p_ui)
+
+    def test_decisiones_samuel_archivo_y_cli_resuelven_borrador(self):
+        os.makedirs(self.cfg.decisiones_dir, exist_ok=True)
+        with open(os.path.join(self.cfg.decisiones_dir, "issue-195.md"), "w", encoding="utf-8") as f:
+            f.write("# Decisiones\n- audio.music apagada por defecto\n")
+        decs = agent.cargar_decisiones_samuel(self.cfg, 195, ["quitar TODO(Samuel) y cablear en cmd/client/audio"])
+        self.assertEqual(len(decs), 2)
+        self.assertIn("audio.music apagada por defecto", decs[0])
+
+        it = {
+            "number": 195,
+            "title": "enhancement(audio): feature flags para la música",
+            "body": "- [ ] Samuel definió el default de `audio.music` (`true` o `false`).",
+            "labels": [{"name": "audio"}],
+        }
+        prompt = agent.build_prompt(self.cfg, it, decisions=decs)
+        self.assertIn("Binding decisions from Samuel", prompt)
+        self.assertNotIn("Open decisions reserved for Samuel", prompt)
+
+    def test_continuar_pr_existente_con_decisiones_samuel(self):
+        # Issue #195 ya tiene agente:pr-abierto y PR #287 en draft sobre agente/195-feature-flags-para-la-musica.
+        self.world.issues = [issue(195, ["agente", "agente:pr-abierto", "audio"],
+                                   title="enhancement(audio): feature flags para la música")]
+        self.world.open_prs = [{
+            "number": 287,
+            "url": "https://github.com/los-lloroncitos/guachiman9/pull/287",
+            "headRefName": "agente/195-feature-flags-para-la-musica",
+            "isDraft": True,
+        }]
+        self.world.remote_branch = True
+
+        agent.run_cycle(self.cfg, only=195, decisions=["audio.music apagada por defecto"])
+
+        # Debe actualizar el PR #287 existente (sin crear uno nuevo) y marcarlo como listo.
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        edits = self.world.gh_calls("pr", "edit")
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0][3], "287")
+        body = edits[0][edits[0].index("--body") + 1]
+        self.assertIn("Decisiones de Samuel aplicadas", body)
+        self.assertIn("audio.music apagada por defecto", body)
+        readies = self.world.gh_calls("pr", "ready")
+        self.assertEqual(len(readies), 1)
+        self.assertNotIn("--undo", readies[0])
+
 if __name__ == "__main__":
     unittest.main()

@@ -126,6 +126,10 @@ class Config:
         # Regla del equipo: no dejar comentarios en GitHub por defecto; el estado se
         # comunica con labels y con el cuerpo del PR. Si alguien los quiere, AGENT_COMMENTS=true.
         self.comments_enabled = env_bool("AGENT_COMMENTS", False)
+        # Tests que fallan solo por el entorno headless del contenedor (no en CI ni en local):
+        # si son los UNICOS fallos de go test, no mandan el PR a borrador; se anota en el PR y el CI decide.
+        raw_known = env("AGENT_KNOWN_ENV_FAILURES", "TestHeadlessDemoFinishes")
+        self.known_env_failures: set[str] = {t.strip() for t in raw_known.split(",") if t.strip()}
 
     @property
     def tz(self) -> ZoneInfo:
@@ -146,6 +150,10 @@ class Config:
     @property
     def logs_dir(self) -> str:
         return os.path.join(self.agent_dir, "logs")
+
+    @property
+    def decisiones_dir(self) -> str:
+        return os.path.join(self.agent_dir, "decisiones")
 
 
 def now_local(cfg: Config) -> dt.datetime:
@@ -594,8 +602,38 @@ def es_retomable(cfg: Config, number: int, dry_run: bool = False) -> bool:
     return True
 
 
+def cargar_decisiones_samuel(cfg: Config, number: int, cli_decisions: list[str] | None = None) -> list[str]:
+    """Lee decisiones ya tomadas por Samuel para un issue desde CLI (--decision) y/o archivo.
+
+    Archivo automatico: data/agent/decisiones/issue-<n>.md (una decision por linea o bullet;
+    se ignoran titulos '#' y lineas vacias). Permite destrabar issues con 'lo decide Samuel'
+    sin editar el issue en GitHub ni empezar de cero."""
+    found: list[str] = []
+    seen: set[str] = set()
+    path = os.path.join(cfg.decisiones_dir, f"issue-{number}.md")
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                for raw in f:
+                    ln = raw.strip()
+                    if not ln or ln.startswith("#"):
+                        continue
+                    ln = ln.lstrip("-* ").strip()
+                    if ln and ln not in seen:
+                        seen.add(ln)
+                        found.append(ln)
+        except OSError as e:
+            log(cfg, f"aviso: no pude leer decisiones de '{path}': {e}")
+    for d in cli_decisions or []:
+        ln = (d or "").strip()
+        if ln and ln not in seen:
+            seen.add(ln)
+            found.append(ln)
+    return found
+
+
 def buscar_issue(cfg: Config, only: int | None = None, dry_run: bool = False,
-                 restart: bool = False) -> dict | None:
+                 restart: bool = False, decisions: list[str] | None = None) -> dict | None:
     """Elige UN issue, con prioridad para los que quedaron a medias (retomables).
 
     Candidato nuevo: abierto, con label `agente`, sin `agente:en-curso`/`agente:pr-abierto`
@@ -634,6 +672,14 @@ def buscar_issue(cfg: Config, only: int | None = None, dry_run: bool = False,
             log(cfg, f"issue #{n}: tiene '{LABEL_DOING}' pero no hay checkpoint para retomar; "
                      f"lo salteo (usa --issue {n} --restart para empezarlo de cero)")
             continue
+        if only is not None and not restart:
+            decs = cargar_decisiones_samuel(cfg, n, decisions)
+            if decs and n in with_pr:
+                branch = with_pr[n][0]
+                log(cfg, f"issue #{n}: ya tiene PR abierto en rama '{branch}' y hay {len(decs)} decision(es) de Samuel; "
+                         f"continuo sobre ese PR para aplicarlas")
+                retomables.append({**it, "_resume": True, "_continue_branch": branch})
+                continue
         if LABEL_PR in labels and not restart:
             log(cfg, f"issue #{n}: ya tiene '{LABEL_PR}', lo salteo")
             continue
@@ -659,6 +705,8 @@ def buscar_issue(cfg: Config, only: int | None = None, dry_run: bool = False,
                     "--json", "number,title,body,labels,comments,url"])
     if chosen.get("_resume"):
         full["_resume"] = True
+    if chosen.get("_continue_branch"):
+        full["_continue_branch"] = chosen["_continue_branch"]
     return full
 
 
@@ -854,10 +902,59 @@ def detectar_decisiones_abiertas(issue: dict) -> list[str]:
     return found
 
 
-def build_prompt(cfg: Config, issue: dict) -> str:
+# Mapeo heuristico de area (prefijo/labels/titulo del issue) -> punto real de cableado en el juego.
+# Evita que Aider agregue solo una API en pkg/ sin conectarla donde produce efecto in-game (como paso en #284/#287).
+AREA_WIRING_HINTS: dict[str, list[str]] = {
+    "audio": ["cmd/client/audio", "cmd/client/music_scene.go"],
+    "ui": ["cmd/client/screens"],
+    "hud": ["cmd/client/screens"],
+    "look": ["cmd/client/screens", "cmd/client/look.go"],
+    "gameplay": ["cmd/client/screens", "cmd/client/main.go"],
+    "pause": ["cmd/client/pause"],
+    "weapon": ["cmd/client/weapon", "cmd/client/screens"],
+    "fx": ["cmd/client/postfx.go", "cmd/client/screens"],
+    "anim": ["cmd/client/screens"],
+}
+
+
+def sugerir_puntos_de_cableado(issue: dict, repo_dir: str = "") -> list[str]:
+    """Deduce donde debe cablearse el cambio en el juego segun el prefijo/labels/titulo del issue."""
+    areas: list[str] = []
+    title = (issue.get("title") or "").strip()
+    m = re.match(r"^[a-z0-9_-]+\(([^)]+)\)", title, re.I)
+    if m:
+        for part in re.split(r"[,/\s]+", m.group(1).lower()):
+            if part in AREA_WIRING_HINTS and part not in areas:
+                areas.append(part)
+    for lab in issue.get("labels") or []:
+        name = (lab.get("name") or "").lower()
+        if name in AREA_WIRING_HINTS and name not in areas:
+            areas.append(name)
+    low = title.lower()
+    if any(w in low for w in ("música", "musica", "radio", "sonido", "audio")) and "audio" not in areas:
+        areas.append("audio")
+    if any(w in low for w in ("hud", "cartel", "banner", "menú", "menu", "pantalla")) and "ui" not in areas:
+        areas.append("ui")
+
+    paths: list[str] = []
+    for area in areas:
+        for p in AREA_WIRING_HINTS[area]:
+            if p not in paths:
+                paths.append(p)
+    # Si el repo existe en disco con cmd/client, filtramos a las rutas que existan de verdad.
+    if repo_dir and os.path.isdir(os.path.join(repo_dir, "cmd/client")):
+        existing = [p for p in paths if os.path.exists(os.path.join(repo_dir, p))]
+        if existing:
+            return existing
+    return paths
+
+
+def build_prompt(cfg: Config, issue: dict, decisions: list[str] | None = None) -> str:
     n = issue["number"]
     comments = issue.get("comments") or []
-    open_decisions = detectar_decisiones_abiertas(issue)
+    decisions = list(decisions or [])
+    open_decisions = [] if decisions else detectar_decisiones_abiertas(issue)
+    wiring_points = sugerir_puntos_de_cableado(issue, cfg.repo_dir)
     lines = [
         f"Resolve GitHub issue #{n} of the repository {cfg.repo} (a Go game using raylib-go).",
         "",
@@ -870,13 +967,30 @@ def build_prompt(cfg: Config, issue: dict) -> str:
         for c in comments[-15:]:
             author = (c.get("author") or {}).get("login", "?")
             lines.append(f"- {author}: {(c.get('body') or '').strip()[:2000]}")
-    if open_decisions:
+    if decisions:
+        lines += [
+            "",
+            "## Binding decisions from Samuel (MUST apply these)",
+            "Samuel has already made the following binding decision(s). Apply them directly in code, docs, and tests, "
+            "remove any related `TODO(Samuel)` comments, and do NOT leave them unresolved:",
+            *[f"- {d}" for d in decisions],
+        ]
+    elif open_decisions:
         lines += [
             "",
             "## Open decisions reserved for Samuel (DO NOT decide these yourself)",
             "The issue explicitly reserves the following decision(s) for Samuel. Do NOT invent a final default or value; "
             "leave a clear `// TODO(Samuel): ...` comment in code/docs and mention it in your summary:",
             *[f"- {d}" for d in open_decisions],
+        ]
+    if wiring_points:
+        lines += [
+            "",
+            "## Wiring requirement (in-game effect)",
+            "This issue asks for an in-game effect. Do NOT stop at adding helper/API functions or flags in `pkg/`. "
+            "You MUST wire the change at the real point of use in the game ("
+            + ", ".join(f"`{p}`" for p in wiring_points)
+            + ") so the effect actually works end-to-end when playing, and cover the wired behavior with tests.",
         ]
     conv = read_conventions(cfg.repo_dir)
     if conv:
@@ -889,12 +1003,47 @@ def build_prompt(cfg: Config, issue: dict) -> str:
         "- Only touch files and functions strictly needed for the issue; strictly respect any 'Fuera de alcance' / 'Out of scope' section.",
         "- Do NOT loosen existing validations, error checks, or tests unless the issue explicitly asks for it.",
         "- Every new exported Go function or method you add MUST be wired up and called from production code (not only from *_test.go).",
-        "- Never choose defaults or product values that the issue says Samuel decides ('lo decide Samuel', 'a definir', etc.); leave a TODO(Samuel) and report it.",
+        "- Format touched Go files with standard `gofmt` style.",
+        "- Never choose defaults or product values that the issue says Samuel decides ('lo decide Samuel', 'a definir', etc.) unless Samuel's binding decisions are given above; otherwise leave a TODO(Samuel) and report it.",
         "- Add or update Go tests when it makes sense.",
         "- The code must compile and `go test ./...` must pass (CGO is enabled, raylib build deps are installed).",
         "- Do not modify .github/workflows, go.mod/go.sum unless strictly necessary, and do not add binary files.",
         "- Do not run git commands that push, and do not touch the main branch.",
-        "- When done, reply with a short summary (in Spanish) of what you changed and why.",
+        "- When done, reply with a short plain-text summary (in Spanish, NO raw code or diffs) of what you changed and why.",
+    ]
+    return "\n".join(lines)
+
+
+def build_decision_prompt(cfg: Config, issue: dict, decisions: list[str], files: list[str]) -> str:
+    """Arma el prompt para aplicar decisiones de Samuel sobre una rama/PR que ya existe."""
+    n = issue["number"]
+    title = (issue.get("title") or "").strip()
+    wiring_points = sugerir_puntos_de_cableado(issue, cfg.repo_dir)
+    lines = [
+        f"Continue working on the existing branch for GitHub issue #{n}: {title}.",
+        "Samuel has provided binding decisions to finalize this PR. Apply them directly in the repository files, "
+        "remove any related `TODO(Samuel)` comments, update docs/tests, and make sure the change is wired end-to-end.",
+        "",
+        "## Binding decisions from Samuel (MUST apply these)",
+        *[f"- {d}" for d in decisions],
+    ]
+    if wiring_points:
+        lines += [
+            "",
+            "## Wiring requirement (in-game effect)",
+            "Ensure the behavior is wired at the actual point of use in the game ("
+            + ", ".join(f"`{p}`" for p in wiring_points)
+            + "), not only in `pkg/` helpers, and add/update tests verifying the wired behavior.",
+        ]
+    if files:
+        lines += ["", "## Files added to chat", *[f"- `{f}`" for f in files]]
+    lines += [
+        "",
+        "## Rules",
+        "- Do NOT reformat untouched lines or change original line endings (CRLF stays CRLF, LF stays LF).",
+        "- Do NOT loosen existing validations or unrelated tests.",
+        "- The relevant files are already added to the chat; edit them directly.",
+        "- Reply with a short plain-text summary in Spanish (NO raw code or diffs) of what you changed.",
     ]
     return "\n".join(lines)
 
@@ -1241,11 +1390,41 @@ def detectar_y_limpiar_ruido_formato(cfg: Config, paths: list[str] | None = None
     return warnings
 
 
+def archivos_go_tocados(cfg: Config, paths: list[str] | None = None) -> list[str]:
+    """Archivos .go existentes y sanos tocados en la rama (sin commitear + commits propios)."""
+    targets = paths if paths is not None else archivos_en_rama_raw(cfg)
+    out: list[str] = []
+    seen: set[str] = set()
+    for rel in targets:
+        if not rel or rel in seen or not rel.endswith(".go") or es_ruta_sospechosa(rel):
+            continue
+        if os.path.isfile(os.path.join(cfg.repo_dir, rel)):
+            seen.add(rel)
+            out.append(rel)
+    return out
+
+
+def formatear_go(cfg: Config, paths: list[str] | None = None) -> list[str]:
+    """Corre `gofmt -w` sobre los archivos .go tocados en la rama antes de cada commit.
+
+    Evita PRs con formato Go desprolijo sin tocar ningun archivo que no haya modificado el agente."""
+    go_files = archivos_go_tocados(cfg, paths)
+    if not go_files:
+        return []
+    proc = run(["gofmt", "-w", *go_files], cwd=cfg.repo_dir, timeout=60)
+    if proc.returncode != 0:
+        log(cfg, f"aviso: gofmt -w devolvio codigo {proc.returncode}: {redact((proc.stderr or '').strip())[:200]}")
+        return []
+    log(cfg, f"formato: aplique gofmt -w en {len(go_files)} archivo(s) Go")
+    return go_files
+
+
 def postprocesar_cambios_aider(cfg: Config) -> list[str]:
-    """Sanea rutas basura, espacios finales, fines de linea y ruido de formato en la rama.
+    """Sanea rutas basura, formatea Go con gofmt, limpia espacios, restaura fines de linea y frena reformateos.
 
     Devuelve advertencias de reformateo excesivo (si quedan) para mandar el PR a borrador."""
     sanear_archivos_sospechosos(cfg)
+    formatear_go(cfg)
     limpiar_espacios_finales(cfg)
     restaurar_fines_de_linea(cfg)
     return detectar_y_limpiar_ruido_formato(cfg)
@@ -1353,26 +1532,64 @@ def extraer_flaky_de_salida(output: str) -> list[str]:
     return found
 
 
-def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
-    """Corre lo mismo que el CI, dentro del contenedor: go vet, go test y go build.
+def extraer_env_failures_de_salida(output: str) -> list[str]:
+    """Recupera tests conocidos de entorno del contenedor anotados por `verificar` (CI decide)."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"^\$ go test \./\.\.\. \(entorno contenedor; CI decide: ([^)]+)\)$", output or "", re.M):
+        for item in m.group(1).split(","):
+            t = item.strip()
+            if t and t not in seen:
+                seen.add(t)
+                found.append(t)
+    return found
 
-    Si `go test ./...` falla, lo reintenta una vez para descartar tests inestables (flaky):
-    si pasa en el reintento, sigue adelante y deja constancia en la salida para el PR.
-    Si AGENT_SMOKE=true y hay xvfb, ademas corre el smoke test (el juego arranca y renderiza).
+
+def _solo_fallos_conocidos_de_entorno(cfg: Config, output: str) -> list[str]:
+    """Devuelve los tests fallidos si TODOS pertenecen a AGENT_KNOWN_ENV_FAILURES (y sin fallo de compilacion)."""
+    if not cfg.known_env_failures:
+        return []
+    names, _, pkgs = extraer_fallos_go_test(output)
+    if not names:
+        return []
+    if any("[build failed]" in p or "[setup failed]" in p for p in pkgs):
+        return []
+    if set(names).issubset(cfg.known_env_failures):
+        return names
+    return []
+
+
+def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
+    """Corre lo mismo que el CI, dentro del contenedor: gofmt -l, go vet, go test y go build.
+
+    - Pasa LIBGL_ALWAYS_SOFTWARE=1 tambien a go test para que tests bajo xvfb rendericen por software.
+    - Si `go test ./...` falla, lo reintenta una vez para descartar tests inestables (flaky).
+    - Si los unicos fallos pertenecen a AGENT_KNOWN_ENV_FAILURES (ej. TestHeadlessDemoFinishes),
+      sigue adelante y deja nota en el PR para que decida el CI.
+    - Si AGENT_SMOKE=true y hay xvfb, ademas corre el smoke test (el juego arranca y renderiza).
     Devuelve (ok, salida). La salida se le pasa a Aider si algo falla.
     """
-    envgo = {"CGO_ENABLED": "1"}
+    envgo = {"CGO_ENABLED": "1", "LIBGL_ALWAYS_SOFTWARE": "1"}
+    output = []
+    go_files = archivos_go_tocados(cfg)
+    if go_files:
+        fmt_proc = run(["gofmt", "-l", *go_files], cwd=cfg.repo_dir, timeout=60, extra_env=envgo)
+        unformatted = [ln.strip() for ln in (fmt_proc.stdout or "").splitlines() if ln.strip()]
+        output.append(f"$ gofmt -l\n{fmt_proc.stdout.strip()}")
+        if fmt_proc.returncode != 0 or unformatted:
+            log(cfg, f"paso 4/6 verificar: FALLO 'gofmt -l' (archivos sin formatear: {', '.join(unformatted[:10])})")
+            return False, redact(tail("\n\n".join(output), cfg.log_chars))
+
     steps = [
         ("go vet ./...", ["go", "vet", "./..."]),
         ("go test ./...", ["go", "test", "./..."]),
         ("go build ./cmd/client", ["go", "build", "-o", "/tmp/guachiman9-agent-bin", "./cmd/client"]),
     ]
-    output = []
     for name, cmd in steps:
         proc = run(cmd, cwd=cfg.repo_dir, timeout=deadline.budget(cfg.test_timeout_min), extra_env=envgo)
         text = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode != 0 and name == "go test ./...":
-            # Reintento unico para tests inestables (como TestHeadlessDemoFinishes en #284).
+            # Reintento unico para tests inestables (flaky).
             flaky_names, _, _ = extraer_fallos_go_test(text)
             etiqueta = ", ".join(flaky_names) if flaky_names else "go test"
             log(cfg, f"paso 4/6 verificar: '{name}' fallo ({etiqueta}); reintento una vez para descartar test inestable (flaky)")
@@ -1382,7 +1599,15 @@ def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
                 log(cfg, f"paso 4/6 verificar: '{name}' paso en el reintento; marco como inestable (flaky): {etiqueta}")
                 output.append(f"$ go test ./... (reintento OK; flaky: {etiqueta})\n{retry_text.strip()}")
                 continue
-            output.append(f"$ {name}\n{retry_text.strip() or text.strip()}")
+            final_text = retry_text.strip() or text.strip()
+            known_only = _solo_fallos_conocidos_de_entorno(cfg, final_text)
+            if known_only:
+                klist = ", ".join(known_only)
+                log(cfg, f"paso 4/6 verificar: solo fallaron test(s) conocidos de entorno del contenedor ({klist}); "
+                         f"no mando a borrador por eso, el CI decide")
+                output.append(f"$ go test ./... (entorno contenedor; CI decide: {klist})\n{final_text}")
+                continue
+            output.append(f"$ {name}\n{final_text}")
             log(cfg, f"paso 4/6 verificar: FALLO '{name}' tambien en el reintento (codigo {retry.returncode})")
             return False, redact(tail("\n\n".join(output), cfg.log_chars))
         output.append(f"$ {name}\n{text.strip()}")
@@ -1678,18 +1903,85 @@ def es_cambio_visual(files: list[str]) -> list[str]:
     return visual
 
 
+CODE_LINE_RE = re.compile(
+    r"^\s*(?:func\s+|type\s+|var\s+|const\s+|import\s+|package\s+|if\s+|for\s+|return\s+|def\s+|class\s+|//|[\}\)\]]+;?$)"
+    r"|:=\s*|\{\s*$"
+)
+BAD_SUMMARY_MARKERS = (
+    "<<<<<<< search", "=======", ">>>>>>> replace",
+    "summarizer unexpectedly failed", "traceback (most recent call last)",
+)
+
+
+def es_resumen_valido(text: str) -> bool:
+    """Valida que el resumen de Aider sea prosa legible y no codigo crudo, diffs ni errores internos.
+
+    En el PR #287 el summarizer de Aider fallo y dejo `dir := t.TempDir()` en 'Qué cambia para el jugador'.
+    Si detectamos marcadores de diff, bloques de codigo o demasiadas lineas de codigo, lo descartamos."""
+    cleaned = (text or "").strip()
+    if len(cleaned) < 15:
+        return False
+    low = cleaned.lower()
+    if any(m in low for m in BAD_SUMMARY_MARKERS):
+        return False
+    if "```" in cleaned:
+        return False
+    non_empty = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    if not non_empty:
+        return False
+    # Si la primera linea ya parece codigo (ej. 'dir := t.TempDir()'), no sirve para 'Qué cambia para el jugador'.
+    if CODE_LINE_RE.search(non_empty[0]):
+        return False
+    code_like = sum(1 for ln in non_empty if CODE_LINE_RE.search(ln))
+    if code_like / len(non_empty) > 0.30:
+        return False
+    return True
+
+
+def resumen_desde_issue(issue: dict) -> str:
+    """Construye un resumen limpio de respaldo a partir del titulo y primer parrafo del issue."""
+    n = int(issue["number"])
+    title = (issue.get("title") or f"issue #{n}").strip()
+    body = (issue.get("body") or "").strip()
+    para_lines: list[str] = []
+    for raw in body.splitlines():
+        ln = raw.strip()
+        if not ln:
+            if para_lines:
+                break
+            continue
+        if ln.startswith("#") or ln.startswith("<!--"):
+            if para_lines:
+                break
+            continue
+        ln = re.sub(r"^[-*]\s*(?:\[[ xX]\]\s*)?", "", ln).strip()
+        if ln:
+            para_lines.append(ln)
+            if len(" ".join(para_lines)) >= 240:
+                break
+    objetivo = " ".join(para_lines)[:260].strip()
+    if objetivo:
+        return f"Implementa #{n} ({title}): {objetivo}"
+    return f"Implementa lo pedido en el issue #{n} ({title})."
+
+
 def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict | None = None,
             draft_reasons: list[str] | None = None, flaky_tests: list[str] | None = None,
             visual_files: list[str] | None = None, open_decisions: list[str] | None = None,
-            unused_exports: list[dict] | None = None, touched_files: list[str] | None = None) -> str:
+            unused_exports: list[dict] | None = None, touched_files: list[str] | None = None,
+            env_failures: list[str] | None = None, applied_decisions: list[str] | None = None) -> str:
     """Cuerpo del PR siguiendo la plantilla oficial del equipo (.github/pull_request_template.md).
 
     Si `failure` o `draft_reasons` vienen, explica claramente por que quedo en borrador."""
     n = int(issue["number"])
     title = (issue.get("title") or f"issue #{n}").strip()
     summary = (summary or "").strip()
+    if not es_resumen_valido(summary):
+        summary = ""
     draft_reasons = list(draft_reasons or [])
     flaky_tests = list(flaky_tests or [])
+    env_failures = list(env_failures or [])
+    applied_decisions = list(applied_decisions or [])
     visual_files = list(visual_files or [])
     open_decisions = list(open_decisions or [])
     unused_exports = list(unused_exports or [])
@@ -1697,7 +1989,8 @@ def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict |
     asset_files = [f for f in touched_files if f.startswith("assets/")]
 
     is_draft = bool(failure or draft_reasons)
-    resumen_corto = summary.splitlines()[0][:240] if summary else f"Implementa lo pedido en el issue #{n} ({title})."
+    fallback_resumen = resumen_desde_issue(issue)
+    resumen_corto = summary.splitlines()[0][:240] if summary else fallback_resumen
 
     if visual_files:
         capturas_txt = (
@@ -1758,9 +2051,17 @@ def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict |
         lines.append("- Archivos tocados: " + ", ".join(f"`{f}`" for f in touched_files[:15]))
     if flaky_tests:
         lines.append(
-            f"- Tests inestables (flaky) detectados en verificacion local (fallaron en el primer intento y pasaron al reintentar): "
+            "- Tests inestables (flaky) detectados en verificacion local (fallaron en el primer intento y pasaron al reintentar): "
             + ", ".join(f"`{t}`" for t in flaky_tests)
         )
+    if env_failures:
+        lines.append(
+            "- Tests de entorno del contenedor (fallan solo dentro del contenedor del agente; el CI de GitHub decide): "
+            + ", ".join(f"`{t}`" for t in env_failures)
+        )
+    if applied_decisions:
+        lines += ["- Decisiones de Samuel aplicadas:"]
+        lines += [f"  - {d}" for d in applied_decisions]
     if summary:
         lines += ["", "### Resumen del agente", summary[:3000]]
 
@@ -1802,11 +2103,21 @@ def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict |
     return "\n".join(lines)
 
 
-def summarize_aider(output: str) -> str:
-    """Ultima parte de la respuesta de Aider, sin ruido, como resumen para el PR."""
+def summarize_aider(output: str, issue: dict | None = None) -> str:
+    """Extrae la respuesta final de Aider y valida que sea prosa legible (no codigo ni diff).
+
+    Si Aider fallo al resumir ('summarizer unexpectedly failed') o devolvio bloques de codigo/diff,
+    cae al resumen armado desde el issue (si se paso `issue`) o devuelve cadena vacia."""
+    skip_prefixes = (
+        "Tokens:", "Aider v", "Model:", "Git repo:", "Repo-map:", "Applied edit to",
+        "Commit ", "Use /help", "Summarizer unexpectedly failed",
+    )
     lines = [ln.rstrip() for ln in (output or "").splitlines()]
-    lines = [ln for ln in lines if ln.strip() and not ln.startswith(("Tokens:", "Aider v", "Model:", "Git repo:"))]
-    return tail("\n".join(lines[-40:]), 2500).strip()
+    lines = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith(skip_prefixes)]
+    candidate = tail("\n".join(lines[-40:]), 2500).strip()
+    if es_resumen_valido(candidate):
+        return candidate
+    return resumen_desde_issue(issue) if issue else ""
 
 
 def buscar_pr_de_rama(cfg: Config, branch: str) -> dict | None:
@@ -1839,6 +2150,8 @@ def abrir_o_actualizar_pr(cfg: Config, issue: dict, branch: str, summary: str, d
         open_decisions=meta.get("open_decisions"),
         unused_exports=meta.get("unused_exports"),
         touched_files=meta.get("touched_files"),
+        env_failures=meta.get("env_failures"),
+        applied_decisions=meta.get("applied_decisions"),
     )
     tipo = "borrador" if draft else "listo para revision"
     if dry_run:
@@ -2023,7 +2336,8 @@ class Run:
     Asi las funciones de cada etapa reciben un unico objeto en vez de diez parametros,
     y el resumen final puede contar que paso."""
 
-    def __init__(self, cfg: Config, issue: dict, state: dict, cp: dict, dry_run: bool, resume: bool) -> None:
+    def __init__(self, cfg: Config, issue: dict, state: dict, cp: dict, dry_run: bool, resume: bool,
+                 decisions: list[str] | None = None) -> None:
         self.cfg = cfg
         self.issue = issue
         self.n = int(issue["number"])
@@ -2031,11 +2345,13 @@ class Run:
         self.cp = cp
         self.dry_run = dry_run
         self.resume = resume
+        self.decisions: list[str] = list(decisions or [])
         self.deadline = Deadline(cfg.issue_timeout_min)
         self.branch = cp.get("branch", "")
         self.failure: dict | None = None     # fallo duro (tests/build/timeout/corte)
         self.draft_reasons: list[str] = []   # motivos adicionales de borrador (alcance, formato, visual, decisiones)
         self.flaky_tests: list[str] = list(cp.get("flaky_tests") or [])
+        self.env_failures: list[str] = list(cp.get("env_failures") or [])
         self.result = ""                     # 'pr_listo' | 'pr_borrador' | 'sin_cambios' | 'sin_pr' | 'dry_run'
         self.pr: dict | None = cp.get("pr")
         self.would = ""                      # que hubiera pasado (solo dry-run)
@@ -2087,8 +2403,9 @@ def etapa_implementar(run: Run) -> bool:
             guardar_wip(run, f"wip: avance retomado del agente local en #{run.n}\n\nRefs #{run.n}.")
         return hay_trabajo(cfg)
     try:
-        out = implementar(cfg, run.issue, build_prompt(cfg, run.issue), run.deadline, "implementacion")
-        cp["aider_summary"] = summarize_aider(out)
+        out = implementar(cfg, run.issue, build_prompt(cfg, run.issue, decisions=run.decisions),
+                          run.deadline, "implementacion")
+        cp["aider_summary"] = summarize_aider(out, run.issue)
     except AgentError as e:
         # Aider fallo o tardo demasiado, pero pudo haber dejado cambios: esos se aprovechan.
         asegurar_en_rama(cfg, run.branch)
@@ -2102,6 +2419,47 @@ def etapa_implementar(run: Run) -> bool:
     run.mark("aider_done")
     guardar_wip(run, f"wip: avance del agente local en #{run.n}\n\nRefs #{run.n}.")
     return True
+
+
+def archivos_contexto_decisiones(cfg: Config, issue: dict, max_files: int = 15) -> list[str]:
+    """Archivos para pasarle a Aider con --file al aplicar decisiones de Samuel sobre un PR existente."""
+    candidates = list(archivos_modificados_en_rama(cfg))
+    for hint in sugerir_puntos_de_cableado(issue, cfg.repo_dir):
+        full = os.path.join(cfg.repo_dir, hint)
+        if os.path.isfile(full):
+            candidates.append(hint)
+        elif os.path.isdir(full):
+            for fn in sorted(os.listdir(full)):
+                if fn.endswith(".go") and not fn.endswith("_test.go"):
+                    candidates.append(os.path.join(hint, fn))
+    if os.path.isfile(os.path.join(cfg.repo_dir, "README.md")):
+        candidates.append("README.md")
+    out: list[str] = []
+    seen: set[str] = set()
+    for rel in candidates:
+        if rel not in seen and os.path.isfile(os.path.join(cfg.repo_dir, rel)):
+            seen.add(rel)
+            out.append(rel)
+        if len(out) >= max_files:
+            break
+    return out
+
+
+def etapa_aplicar_decisiones(run: Run) -> bool:
+    """Aplica decisiones vinculantes de Samuel sobre una rama/PR que ya existe (sin empezar de cero)."""
+    cfg, cp = run.cfg, run.cp
+    asegurar_en_rama(cfg, run.branch)
+    ctx_files = archivos_contexto_decisiones(cfg, run.issue)
+    msg = build_decision_prompt(cfg, run.issue, run.decisions, ctx_files)
+    log(cfg, f"continuo sobre la rama '{run.branch}' aplicando {len(run.decisions)} decision(es) de Samuel")
+    out = implementar(cfg, run.issue, msg, run.deadline, "decisiones", files=ctx_files)
+    cp["aider_summary"] = summarize_aider(out, run.issue)
+    # Limpiamos tests_run para forzar una verificacion fresca despues de aplicar las decisiones.
+    (cp.get("stages") or {}).pop("tests_run", None)
+    cp["fix_iterations"] = 0
+    save_checkpoint(cfg, cp, run.dry_run)
+    guardar_wip(run, f"feat: aplicar decisiones de Samuel en #{run.n}\n\nRefs #{run.n}.")
+    return hay_trabajo(cfg)
 
 
 def etapa_verificar(run: Run) -> None:
@@ -2144,8 +2502,11 @@ def etapa_verificar(run: Run) -> None:
             break
         ok, out = verificar(cfg, run.deadline)
     flaky = extraer_flaky_de_salida(out)
+    env_fails = extraer_env_failures_de_salida(out)
     run.flaky_tests = flaky
+    run.env_failures = env_fails
     cp["flaky_tests"] = flaky
+    cp["env_failures"] = env_fails
     cp["tests_ok"] = ok
     cp["tests_tail"] = tail(out, 3000)
     if not ok:
@@ -2171,7 +2532,8 @@ def etapa_publicar(run: Run) -> None:
     touched = archivos_modificados_en_rama(cfg)
     unused_exports = chequear_alcance_go(cfg)
     visual_files = es_cambio_visual(touched)
-    open_decisions = detectar_decisiones_abiertas(run.issue)
+    # Si Samuel ya paso decisiones vinculantes, las decisiones abiertas se consideran resueltas.
+    open_decisions = [] if run.decisions else detectar_decisiones_abiertas(run.issue)
 
     draft_reasons = list(run.draft_reasons)
     if unused_exports:
@@ -2191,6 +2553,8 @@ def etapa_publicar(run: Run) -> None:
     pr_meta = {
         "draft_reasons": draft_reasons,
         "flaky_tests": run.flaky_tests,
+        "env_failures": run.env_failures,
+        "applied_decisions": run.decisions,
         "visual_files": visual_files,
         "open_decisions": open_decisions,
         "unused_exports": unused_exports,
@@ -2342,29 +2706,40 @@ def resumen_final(run: Run) -> None:
     log(cfg, "\n".join(lineas))
 
 
-def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart: bool = False) -> bool:
+def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart: bool = False,
+                   decisions: list[str] | None = None) -> bool:
     """Recorre las etapas de un issue usando checkpoints. Devuelve True si termino con PR
     (o dry-run con cambios)."""
     n = int(issue["number"])
+    decs = cargar_decisiones_samuel(cfg, n, decisions)
+    continue_branch = (issue.get("_continue_branch") or "") if not restart else ""
     if restart:
         discard_checkpoint(cfg, n, dry_run)
     cp = load_checkpoint(cfg, n, dry_run)
-    resume = es_retomable(cfg, n, dry_run) and not restart
-    if not resume:
+    resume = (es_retomable(cfg, n, dry_run) or bool(continue_branch)) and not restart
+    if not resume or not cp:
         # Checkpoint terminado o inexistente: arrancamos uno nuevo (un reintento manual empieza limpio).
         cp = new_checkpoint(cfg, issue)
+    if continue_branch:
+        cp["branch"] = continue_branch
     cp["attempts"] = int(cp.get("attempts", 0)) + 1
     cp["status"] = "in_progress"
     save_checkpoint(cfg, cp, dry_run)
-    if resume:
+    if continue_branch:
+        log(cfg, f"continuo el PR existente del issue #{n} en rama '{continue_branch}' con decisiones de Samuel (intento {cp['attempts']})")
+    elif resume:
         log(cfg, f"retomo el issue #{n} desde la etapa '{ultima_etapa(cp)}' (intento {cp['attempts']})")
 
-    run = Run(cfg, issue, state, cp, dry_run, resume)
+    run = Run(cfg, issue, state, cp, dry_run, resume, decisions=decs)
     try:
         if not run.done("claimed"):
-            set_labels(cfg, n, [LABEL_DOING], [LABEL_FAIL] if restart else [], dry_run)
+            set_labels(cfg, n, [LABEL_DOING], [LABEL_FAIL] if (restart or continue_branch) else [], dry_run)
             run.mark("claimed")
-        if not run.done("branch_ready"):
+        if continue_branch:
+            run.branch = preparar_rama(cfg, issue, resume=True, saved_branch=continue_branch)
+            run.mark("cloned")
+            run.mark("branch_ready", branch=run.branch)
+        elif not run.done("branch_ready"):
             run.branch = preparar_rama(cfg, issue, resume=resume, saved_branch=cp.get("branch", ""))
             run.mark("cloned")
             run.mark("branch_ready", branch=run.branch)
@@ -2372,7 +2747,11 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
             run.branch = preparar_rama(cfg, issue, resume=True, saved_branch=cp.get("branch", ""))
         run.cp["branch"] = run.branch
 
-        if not etapa_implementar(run):
+        if continue_branch:
+            ok_work = etapa_aplicar_decisiones(run)
+        else:
+            ok_work = etapa_implementar(run)
+        if not ok_work:
             sin_cambios(run, "Aider no modifico ningun archivo")
         else:
             etapa_verificar(run)
@@ -2432,7 +2811,8 @@ def recover_interrupted(cfg: Config, state: dict, dry_run: bool) -> None:
         set_labels(cfg, n, [LABEL_FAIL], [LABEL_DOING], dry_run)
 
 
-def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, restart: bool = False) -> None:
+def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, restart: bool = False,
+              decisions: list[str] | None = None) -> None:
     install_signal_handlers()
     state = load_state(cfg)
     if not dry_run:
@@ -2445,7 +2825,7 @@ def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, resta
         if not dry_run:
             save_state(cfg, state)
 
-    issue = buscar_issue(cfg, only, dry_run=dry_run, restart=restart)
+    issue = buscar_issue(cfg, only, dry_run=dry_run, restart=restart, decisions=decisions)
     if not issue:
         if only is None:
             log(cfg, "sin issues para el agente")
@@ -2474,7 +2854,7 @@ def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, resta
         state["current"] = {"issue": issue["number"], "started": now_local(cfg).isoformat()}
         save_state(cfg, state)
     try:
-        procesar_issue(cfg, issue, state, dry_run, restart=restart)
+        procesar_issue(cfg, issue, state, dry_run, restart=restart, decisions=decisions)
     finally:
         if not dry_run:
             state["current"] = None
@@ -2492,6 +2872,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="trabaja solo en local: sin push, sin PR, sin labels ni comentarios")
     ap.add_argument("--issue", type=int, help="procesa este issue puntual (aunque no tenga el label 'agente')")
     ap.add_argument("--restart", action="store_true", help="descarta el checkpoint del issue y empieza de cero")
+    ap.add_argument("--decision", action="append", default=[],
+                    help="decision vinculante de Samuel para el issue (repetible; tambien se lee data/agent/decisiones/issue-<n>.md)")
     ap.add_argument("--list-models", action="store_true", help="lista los modelos del proxy (GET {base}/v1/models) y termina")
     args = ap.parse_args(argv)
 
@@ -2506,7 +2888,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once or args.issue is not None or args.dry_run or args.restart:
         try:
-            run_cycle(cfg, dry_run=args.dry_run, only=args.issue, restart=args.restart)
+            run_cycle(cfg, dry_run=args.dry_run, only=args.issue, restart=args.restart, decisions=args.decision)
             return 0
         except Interrupted as e:
             log(cfg, f"corte: {e}")

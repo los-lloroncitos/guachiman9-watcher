@@ -20,7 +20,7 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       libgl1-mesa-dev libxi-dev libxcursor-dev libxrandr-dev \
       libxinerama-dev libwayland-dev libxkbcommon-dev \
-      xvfb libgl1-mesa-dri \
+      xvfb xauth libgl1-mesa-dri \
  # g++: el repo compila un puente en C++ (pkg/engine/collision/vhacd/bridge.cpp) con CGO.
       g++ pkg-config \
  && rm -rf /var/lib/apt/lists/*
@@ -37,6 +37,7 @@ ENV TZ=America/Argentina/Buenos_Aires \
     GOPATH=/data/agent/gopath \
     GOCACHE=/data/agent/gocache \
     CGO_ENABLED=1 \
+    LIBGL_ALWAYS_SOFTWARE=1 \
     GOTOOLCHAIN=local
 
 WORKDIR /app

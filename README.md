@@ -366,15 +366,15 @@ El archivo guarda además la rama, la cantidad de intentos y el estado (`in_prog
 4. Clona o actualiza el repo en `data/agent/repo`, crea `agente/<n>-<slug>` desde el último `main`
    y le pasa a Aider el título, la descripción y los comentarios del issue, más las convenciones.
 5. Antes de **cada** commit (WIP, arreglos, rescates y publicación) sanea tanto lo pendiente como lo ya
-   commiteado en la rama (`origin/main...HEAD`): elimina o reubica rutas sospechosas, limpia espacios
-   finales, restaura el fin de línea original (CRLF o LF) contra `origin/main` y revisa `git diff -w`
+   commiteado en la rama (`origin/main...HEAD`): elimina o reubica rutas sospechosas, aplica `gofmt -w` a
+   los `.go` tocados, limpia espacios finales, restaura el fin de línea original (CRLF o LF) contra `origin/main` y revisa `git diff -w`
    contra el diff normal para revertir archivos con puro ruido de espacios o avisar si hubo reformateo excesivo.
    Apenas hay cambios, hace un commit WIP (`--no-verify`, excluyendo `.aider*` vía `.git/info/exclude`)
    y lo **pushea**. Así, aunque se corte después, el trabajo ya está en GitHub.
-6. Verifica dentro del contenedor lo mismo que el CI: `go vet ./...`, `go test ./...`,
+6. Verifica dentro del contenedor lo mismo que el CI: `gofmt -l` sobre los `.go` tocados, `go vet ./...`, `go test ./...` (con `LIBGL_ALWAYS_SOFTWARE=1`),
    `go build ./cmd/client` y, si hay xvfb, el smoke test (`scripts/ci-smoke.sh`).
    Si `go test ./...` falla, lo reintenta una vez para descartar tests inestables (*flaky*): si pasa en
-   el reintento, sigue adelante y lo anota en el cuerpo del PR. Si confirma fallo, le pasa a Aider los
+   el reintento, sigue adelante y lo anota en el cuerpo del PR. Si los únicos tests que fallan están en `AGENT_KNOWN_ENV_FAILURES` (por defecto `TestHeadlessDemoFinishes`), tampoco manda a borrador y deja nota para que decida el CI. Si confirma fallo, le pasa a Aider los
    bloques `--- FAIL: TestX` concretos, los paquetes fallidos, el resumen del issue y `--file` con los
    archivos del error y de la rama (hasta 2 veces; si un intento no cambia nada, corta y pasa a PR borrador).
 7. **Chequeos de calidad y reglas del equipo antes de publicar (plantilla oficial del repo):**
@@ -440,6 +440,7 @@ AGENT_MODEL=openai/<modelo>
 
 Opcionales: `MAX_ISSUES_PER_DAY` (3), `MAX_OPEN_PRS` (5: tope de PRs abiertos en el repo antes de tomar un issue nuevo),
 `AGENT_COMMENTS` (`false` por defecto: respeta la regla de no comentar en GitHub; poner `true` si se quieren comentarios),
+`AGENT_KNOWN_ENV_FAILURES` (`TestHeadlessDemoFinishes` por defecto: tests conocidos que fallan solo en el contenedor; el CI decide),
 `ISSUE_TIMEOUT_MINUTES` (45), `AIDER_TIMEOUT_MINUTES` (15), `MAX_FIX_ITERATIONS` (2), `MAX_CI_ATTEMPTS` (2),
 `AGENT_SMOKE` (true: corre el smoke test local), `AGENT_EDIT_FORMAT` (`diff` por defecto: usa bloques SEARCH/REPLACE en vez de `whole`).
 `POLL_MINUTES`, `ACTIVE_HOURS`, `TZ_NAME` y `REPO` se comparten con el watcher.
@@ -473,6 +474,10 @@ docker compose run --rm agent --once
 docker compose run --rm agent --issue N
 # descartar el checkpoint y empezar ese issue de cero
 docker compose run --rm agent --issue N --restart
+# pasar decisiones vinculantes de Samuel (también lee data/agent/decisiones/issue-<N>.md).
+# Si ya hay un PR abierto para ese issue (ej. #287 para #195), continúa sobre la misma rama y lo actualiza:
+docker compose run --rm agent --issue 195 \
+  --decision "audio.music apagada por defecto (MusicEnabled() devuelve false sin override), quitar TODO(Samuel), documentar en la tabla de flags del README y cablear en cmd/client/audio"
 ```
 
 `--dry-run` deja la rama `agente/<n>-<slug>` y los commits en `data/agent/repo` para revisarlos,
