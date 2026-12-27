@@ -1682,8 +1682,6 @@ class TestCandadoYCarpetaPorIssue(Base):
             self.runp.start()
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestLimpiezaSimbolosSinUso(Base):
@@ -2404,3 +2402,17 @@ class TestDecisionListo(unittest.TestCase):
         self.assertIn("![x](url)", nuevo)
         self.assertNotIn("Pendiente de capturas", nuevo)
         self.assertIn("## Assets", nuevo)
+
+
+class TestRunTimeout(unittest.TestCase):
+    """Si un comando se pasa de tiempo, run() lo mata y devuelve 124 en vez de explotar."""
+
+    def test_timeout_mata_el_proceso_y_devuelve_124(self):
+        # Bug real (#294): faltaba `import signal` y el agente moria con NameError al cortar el comando.
+        res = agent.config.run(["sleep", "5"], timeout=0.5)
+        self.assertEqual(res.returncode, 124)
+        self.assertIn("timeout", res.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

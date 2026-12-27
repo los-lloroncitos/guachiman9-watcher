@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import re
+import signal  # para matar el grupo de procesos cuando un comando se pasa de tiempo
 import subprocess
 import sys
 import time
