@@ -441,8 +441,36 @@ El archivo guarda además la rama, la cantidad de intentos y el estado (`in_prog
      tipos, variables y constantes) que el juego no usa de verdad fuera de `*_test.go`. Un uso desde otro
      símbolo nuevo que tampoco se usa **no** cuenta como cableado (así se escapó `MusicEnabled` en el PR #287:
      solo lo llamaba `TracksForScene`, que tampoco se usaba), y tampoco cuentan los tests ni los comentarios.
-     Si encuentra alguno, le pide a Aider **un arreglo de cableado** nombrando los símbolos y los puntos de
-     cableado del área. Si siguen sin uso, el PR queda en borrador listándolos.
+     Si encuentra alguno, **por defecto lo borra** (`limpieza.py`), junto con los helpers, campos y tests
+     nuevos que solo existían para él, y saca los imports que quedan sin uso. Antes, el agente le pedía a
+     Aider "cablearlo": en el PR #287 eso hizo que `initMusic` filtrara con `TracksForScene`, una función
+     muerta, y la radio quedó muda con `audio.music=true` (commit `450226b`). Solo pide **cablear** un
+     símbolo si el issue o una `--decision` lo nombra y pide usarlo (por ejemplo "cablear X en initMusic");
+     nombrarlo para borrarlo no cuenta. El borrado es determinístico (sin LLM); si no alcanza o rompe algo,
+     se deshace y se le pide a Aider con un prompt estricto de borrado. Después de cada paso se vuelve a
+     verificar (vet, test, build) y se controla que no se haya borrado código de la base ni perdido llamadas
+     que ya hacía una función existente; si algo falla, se deshace el paso con un commit nuevo (sin reescribir
+     historia). El commit de este paso es `refactor: eliminar simbolos sin uso`. Si al final siguen quedando
+     símbolos sin uso, el PR queda en borrador listándolos.
+
+     ```mermaid
+     flowchart TD
+         A["símbolos Go exportados nuevos<br/>sin uso fuera de tests"] --> B{"¿el issue o una decision<br/>pide usar ese simbolo?"}
+         B -->|no, por defecto| C["borrar automaticamente:<br/>simbolo + helpers, campos,<br/>tests nuevos e imports sin uso"]
+         C --> D{"verificacion OK, sin codigo<br/>de la base borrado y sin<br/>llamadas previas perdidas?"}
+         D -->|si| E["commit refactor: eliminar<br/>simbolos sin uso"]
+         D -->|no| F["deshacer y pedir a Aider<br/>BORRAR (prompt estricto)"]
+         F --> G{"mismos controles y<br/>el simbolo ya no existe?"}
+         G -->|si| E
+         G -->|no| H["deshacer: queda como estaba"]
+         B -->|si| I["pedir a Aider cablear<br/>SIN reemplazar caminos existentes"]
+         I --> J{"mismos controles?"}
+         J -->|si| K["commit refactor: cablear<br/>simbolos pedidos"]
+         J -->|no| H
+         E --> L["chequeo de publicacion"]
+         K --> L
+         H --> L
+     ```
    - **gofmt final:** justo antes del commit final y del PR corre `gofmt -w` sobre los `.go` tocados y
      comprueba que `gofmt -l` quede limpio; si no, el PR queda en borrador con el motivo.
    - **Markdown sin reformateos:** en los `.md` tocados, las líneas que solo cambiaron de formato (fin de
@@ -492,6 +520,7 @@ flowchart LR
     ETAPAS --> AID["aider.py<br/>Aider, tokens, validación resumen"]
     ETAPAS --> POST["postproceso.py<br/>rutas, gofmt, CRLF, diff -w"]
     ETAPAS --> VER["verificacion.py<br/>gofmt -l, vet, test, build, alcance"]
+    ETAPAS --> LIMP["limpieza.py<br/>borrar simbolos nuevos sin uso"]
     ETAPAS --> REP["reporte.py<br/>Markdown en data/agent/runs/"]
     ETAPAS --> GH
     CFG["config.py<br/>env, Config, redact, log, run"] -.-> PIPE
@@ -509,6 +538,7 @@ flowchart LR
 | `agent/guachiman_agent/postproceso.py` | Saneamiento de rutas basura, `gofmt -w`, espacios finales, CRLF/LF y `git diff -w`. |
 | `agent/guachiman_agent/prompts.py` | `build_prompt`, `build_fix_prompt`, `build_decision_prompt`, cableado por área y decisiones de Samuel. |
 | `agent/guachiman_agent/aider.py` | Invocación de Aider, parseo de tokens/costo y validación del resumen del PR. |
+| `agent/guachiman_agent/limpieza.py` | Borrado determinístico de símbolos Go nuevos sin uso, decisión borrar/cablear y controles posteriores. |
 | `agent/guachiman_agent/verificacion.py` | `gofmt -l`, `go vet`, `go test` (flaky + `AGENT_KNOWN_ENV_FAILURES`), `go build`, smoke y alcance Go. |
 | `agent/guachiman_agent/github.py` | Interacción con `gh`: labels, plantilla de PR, tope `MAX_OPEN_PRS` y `vigilar_ci`. |
 | `agent/guachiman_agent/reporte.py` | Genera el reporte Markdown de cada corrida en `data/agent/runs/`. |
@@ -529,7 +559,7 @@ La ruta exacta también aparece en el resumen final que imprime el contenedor. C
 - **Encabezado:** número y título del issue, modo (`real` / `dry-run`), duración total, rama, link del PR (si quedó en borrador, el motivo exacto) y estado final.
 - **Línea de tiempo de etapas:** tabla con inicio, duración y resultado de cada etapa (`reclamar`, `preparar_rama`, `implementar`/`aplicar_decisiones`, `verificar`, `publicar`, `rescate`).
 - **Llamadas al LLM / Aider:** etapa, modelo usado, duración y tokens/costo parseados del log de Aider (`n/d` si el proveedor no los informa).
-- **Archivos tocados**, **Verificación** (cada check OK/FALLO, tests *flaky*, fallos conocidos de entorno y alcance Go), **Acciones de post-proceso** (`gofmt`, espacios finales, CRLF/LF, rutas saneadas, Markdown restaurado y arreglo de cableado), **PRs reemplazados** (si cerró PRs anteriores del mismo issue), **Decisiones de Samuel aplicadas** y **enlaces a los logs crudos** (`data/agent/logs/`).
+- **Archivos tocados**, **Verificación** (cada check OK/FALLO, tests *flaky*, fallos conocidos de entorno y alcance Go), **Acciones de post-proceso** (`gofmt`, espacios finales, CRLF/LF, rutas saneadas, Markdown restaurado, limpieza de simbolos sin uso y cableado pedido), **PRs reemplazados** (si cerró PRs anteriores del mismo issue), **Decisiones de Samuel aplicadas** y **enlaces a los logs crudos** (`data/agent/logs/`).
 
 
 ### Ver las runs en Phoenix

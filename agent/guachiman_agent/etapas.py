@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 import time
 
-from . import aider, checkpoints, config, git_ops, github, postproceso, prompts, reporte, trazas, verificacion
+from . import aider, checkpoints, config, git_ops, github, limpieza, postproceso, prompts, reporte, trazas, verificacion
 from .checkpoints import (
     Interrupted,
     STAGES,
@@ -284,50 +284,195 @@ def etapa_verificar(run: Run) -> None:
 
 
 
-def cablear_simbolos_sueltos(run: Run) -> list[dict]:
-    """Si hay simbolos Go exportados nuevos sin uso real, le pide a Aider cablearlos (un arreglo).
+def _problemas_del_paso(cfg: Config, antes: dict, base: dict) -> list[str]:
+    """Controles posteriores a un paso de limpieza o cableado. Devuelve los problemas encontrados.
 
-    Por que antes de publicar: en el PR #287 quedaron `TracksForScene` y `MusicEnabled` sin usar
-    fuera de tests. Mandarlo a borrador avisa, pero no lo arregla. Primero intentamos que Aider
-    los conecte al juego, nombrando los simbolos y los puntos de cableado; si siguen sueltos,
-    el chequeo de publicacion deja el PR en borrador y los lista. Devuelve lo que sigue sin uso."""
+    1. No se borro codigo que ya existia en la base y seguia en el PR.
+    2. Ninguna funcion preexistente perdio una llamada que hacia (camino que funcionaba reemplazado)."""
+    despues = limpieza.leer_arbol_actual(cfg)
+    problemas = []
+    borradas = limpieza.declaraciones_base_borradas(antes, despues, base)
+    if borradas:
+        problemas.append("se borro codigo que existia en la base: " + ", ".join(borradas[:6]))
+    perdidas = limpieza.llamadas_previas_perdidas(antes, despues, base)
+    if perdidas:
+        problemas.append("se perdieron llamadas previas: " + "; ".join(perdidas[:6]))
+    return problemas
+
+
+def _hay_cambios_sin_commitear(cfg: Config) -> bool:
+    return bool(git_ops.changed_files(cfg))
+
+
+def _deshacer(run: Run, punto: str, motivo: str) -> None:
+    """Vuelve al estado guardado. Si el paso ya se habia commiteado, deja un commit nuevo que lo revierte."""
+    limpieza.volver_al_punto(run.cfg, punto)
+    if git_ops.commits_ahead(run.cfg) > 0:
+        guardar_wip(run, f"revert: {motivo} del agente local en #{run.n}\n\nRefs #{run.n}.")
+
+
+def limpiar_simbolos_sin_uso(run: Run) -> list[dict]:
+    """Si hay simbolos Go exportados nuevos sin uso real, los BORRA (por defecto) antes de publicar.
+
+    Por que borrar y no cablear: en el PR #287 (issue #195) el viejo "arreglo de cableado" le pidio
+    a Aider conectar TracksForScene, que nadie usaba. Aider la metio en initMusic reemplazando el
+    filtro que funcionaba, y la radio quedo muda con audio.music=true. Un simbolo nuevo sin uso es
+    codigo muerto: lo correcto es sacarlo, junto con helpers, campos y tests nuevos que solo existian
+    para el.
+
+    Pasos:
+    1. Detectar simbolos nuevos sin uso (grafo de usos de verificacion.chequear_alcance_go).
+    2. Separar: borrar (por defecto) o cablear (solo si el issue o una decision pide usar ESE simbolo).
+    3. Borrar de forma deterministica, sin LLM. Si no alcanza o rompe algo, respaldo con Aider y
+       un prompt estricto de borrado.
+    4. Cablear solo los simbolos pedidos, con un prompt que prohibe reemplazar caminos existentes.
+    5. Despues de cada paso: verificar (gofmt, vet, test, build) y controlar que no se haya borrado
+       codigo de la base ni perdido llamadas previas. Si algo falla, se deshace el paso.
+    Si al final siguen quedando simbolos sin uso, el chequeo de publicacion deja el PR en borrador."""
     cfg = run.cfg
     git_ops.asegurar_en_rama(cfg, run.branch)
     sueltos = verificacion.chequear_alcance_go(cfg)
     if not sueltos:
         return []
     if run.failure is not None:
-        log(cfg, "alcance: la verificacion fallo, no pido cableado hasta que el codigo pase")
+        log(cfg, "alcance: la verificacion fallo, no limpio simbolos sin uso hasta que el codigo pase")
         return sueltos
     if run.deadline.remaining() <= 60:
-        log(cfg, "alcance: queda poco tiempo del issue; no pido cableado a Aider y sigo a publicar")
+        log(cfg, "alcance: queda poco tiempo del issue; no limpio simbolos sin uso y sigo a publicar")
         return sueltos
-    nombres = ", ".join(x["name"] for x in sueltos)
-    log(cfg, f"alcance: simbolos sin cablear ({nombres}); le pido a Aider que los conecte al juego (arreglo de cableado)")
+
+    # Guardamos todo lo pendiente antes de empezar, para poder volver a este punto si algo sale mal.
+    git_ops.commit_cambios(cfg, run.branch, f"wip: cambios pendientes del agente local en #{run.n}\n\nRefs #{run.n}.")
+    a_borrar, a_cablear = limpieza.separar_por_intencion(sueltos, run.issue, run.decisions)
+    if a_borrar:
+        log(cfg, "alcance: simbolos nuevos sin uso que se BORRAN (nadie pidio usarlos): "
+                 + ", ".join(x["name"] for x in a_borrar))
+        _borrar_paso(run, a_borrar, protegidos={x["name"] for x in a_cablear})
+    if a_cablear:
+        pendientes = {x["name"] for x in verificacion.chequear_alcance_go(cfg)}
+        pedidos = [x for x in a_cablear if x["name"] in pendientes]
+        if pedidos and run.failure is None:
+            log(cfg, "alcance: el issue o una decision pide usar estos simbolos, pido cablearlos sin tocar caminos existentes: "
+                     + ", ".join(x["name"] for x in pedidos))
+            _cablear_paso(run, pedidos)
+    return verificacion.chequear_alcance_go(cfg)
+
+
+def _verificar_y_controlar(run: Run, antes: dict, base: dict, paso: str) -> list[str]:
+    """Corre la verificacion existente y los controles posteriores. Devuelve problemas (vacio = OK)."""
+    problemas = _problemas_del_paso(run.cfg, antes, base)
+    ok, out = verificacion.verificar(run.cfg, run.deadline)
+    if not ok:
+        problemas.append(f"fallo '{verificacion.paso_fallido_de_salida(out)}' despues de {paso}")
+        run.cp["limpieza_salida"] = out
+    return problemas
+
+
+def _borrar_paso(run: Run, a_borrar: list[dict], protegidos: set[str]) -> None:
+    """Borra simbolos nuevos sin uso: primero automatico, y si no alcanza, con Aider."""
+    cfg = run.cfg
+    nombres = ", ".join(x["name"] for x in a_borrar)
+    base = limpieza.archivos_base(cfg)
+    antes = limpieza.leer_arbol_actual(cfg)
+    punto = limpieza.guardar_punto(cfg)
+
+    # Paso A: borrado deterministico.
+    limpieza.borrar_simbolos_nuevos_sin_uso(cfg, a_borrar, protegidos=protegidos)
+    if _hay_cambios_sin_commitear(cfg):
+        # El chequeo de alcance mira el diff commiteado (origin/base...HEAD): commiteamos antes de revisar.
+        guardar_wip(run, f"refactor: eliminar simbolos sin uso del agente local en #{run.n}\n\nRefs #{run.n}.")
+        problemas = _verificar_y_controlar(run, antes, base, "borrar simbolos sin uso")
+        quedan = [x for x in verificacion.chequear_alcance_go(cfg) if x["name"] in {y["name"] for y in a_borrar}]
+        if not problemas and not quedan:
+            run.report.registrar_postproceso(f"limpieza: borre automaticamente simbolos nuevos sin uso ({nombres})")
+            log(cfg, f"limpieza: listo, {nombres} quedaron eliminados y la verificacion pasa")
+            return
+        motivo = "; ".join(problemas) if problemas else "siguen sin uso: " + ", ".join(x["name"] for x in quedan)
+        log(cfg, f"limpieza: el borrado automatico no quedo bien ({motivo}); deshago y pruebo con Aider")
+        _deshacer(run, punto, "deshacer borrado automatico de simbolos sin uso")
+    else:
+        log(cfg, "limpieza: el borrado automatico no cambio nada; pruebo con Aider")
+
+    # Paso B: respaldo con Aider y prompt estricto de borrado.
+    if run.deadline.remaining() <= 60:
+        run.report.registrar_postproceso(f"limpieza: sin tiempo para pedirle a Aider borrar {nombres}")
+        return
     fix_files = verificacion.archivos_para_fix(cfg, "")
-    for x in sueltos:
+    for x in a_borrar:
         if x["file"] not in fix_files:
             fix_files.append(x["file"])
-    msg = prompts.build_wiring_prompt(cfg, run.issue, sueltos, fix_files, decisions=run.decisions)
+    msg = prompts.build_delete_unused_prompt(cfg, run.issue, a_borrar, fix_files, decisions=run.decisions)
+    try:
+        aider.implementar(cfg, run.issue, msg, run.deadline, "limpieza", files=fix_files, report=run.report)
+    except AgentError as e:
+        log(cfg, f"el pedido de limpieza a Aider fallo: {e.reason}")
+    if not _hay_cambios_sin_commitear(cfg):
+        log(cfg, "limpieza: Aider no cambio nada")
+        run.report.registrar_postproceso(f"limpieza: no se pudo borrar {nombres}")
+        return
+    guardar_wip(run, f"refactor: eliminar simbolos sin uso del agente local en #{run.n}\n\nRefs #{run.n}.")
+    problemas = _verificar_y_controlar(run, antes, base, "borrar simbolos sin uso")
+    # Si Aider "cableo" en vez de borrar, el simbolo sigue existiendo: eso tambien es un problema.
+    siguen = [x["name"] for x in verificacion.chequear_alcance_go(cfg) if x["name"] in {y["name"] for y in a_borrar}]
+    presentes = _siguen_declarados(cfg, a_borrar)
+    if presentes:
+        problemas.append("Aider no borro: " + ", ".join(presentes) + (" (siguen sin uso)" if siguen else " (los conecto en vez de borrarlos)"))
+    if problemas:
+        log(cfg, "limpieza: deshago lo que hizo Aider porque " + "; ".join(problemas))
+        _deshacer(run, punto, "deshacer limpieza de simbolos sin uso")
+        run.report.registrar_postproceso(f"limpieza: deshice el intento de Aider ({'; '.join(problemas)})")
+        return
+    run.report.registrar_postproceso(f"limpieza: Aider borro simbolos nuevos sin uso ({nombres})")
+
+
+def _siguen_declarados(cfg: Config, objetivos: list[dict]) -> list[str]:
+    """Nombres objetivo que todavia estan declarados en codigo de produccion."""
+    nombres = {x["name"] for x in objetivos}
+    actuales = limpieza.leer_arbol_actual(cfg)
+    quedan = set()
+    for rel, texto in actuales.items():
+        if rel.endswith("_test.go"):
+            continue
+        for d in limpieza.declaraciones_go(texto):
+            if d["kind"] != "field" and d["name"] in nombres:
+                quedan.add(d["name"])
+    return sorted(quedan)
+
+
+def _cablear_paso(run: Run, pedidos: list[dict]) -> None:
+    """Pide a Aider cablear SOLO simbolos que el issue o una decision piden usar, y controla el resultado."""
+    cfg = run.cfg
+    nombres = ", ".join(x["name"] for x in pedidos)
+    base = limpieza.archivos_base(cfg)
+    antes = limpieza.leer_arbol_actual(cfg)
+    punto = limpieza.guardar_punto(cfg)
+    fix_files = verificacion.archivos_para_fix(cfg, "")
+    for x in pedidos:
+        if x["file"] not in fix_files:
+            fix_files.append(x["file"])
+    msg = prompts.build_wiring_prompt(cfg, run.issue, pedidos, fix_files, decisions=run.decisions)
     try:
         aider.implementar(cfg, run.issue, msg, run.deadline, "cableado", files=fix_files, report=run.report)
     except AgentError as e:
-        log(cfg, f"el arreglo de cableado fallo: {e.reason}")
-    postproceso.postprocesar_cambios_aider(cfg, report=run.report)
-    if not guardar_wip(run, f"wip: cableado de simbolos del agente local en #{run.n}\n\nRefs #{run.n}."):
-        log(cfg, "el arreglo de cableado no modifico ningun archivo")
+        log(cfg, f"el pedido de cableado fallo: {e.reason}")
+    if not _hay_cambios_sin_commitear(cfg):
+        log(cfg, "cableado: Aider no modifico ningun archivo")
         run.report.registrar_postproceso(f"cableado: Aider no cambio nada para {nombres}")
-        return sueltos
-    ok, out = verificacion.verificar(cfg, run.deadline)
-    if not ok:
-        paso = verificacion.paso_fallido_de_salida(out)
-        run.failure = {"reason": f"fallo '{paso}' despues del arreglo de cableado", "failed_step": paso, "log_text": out}
-        run.cp["tests_ok"] = False
-    sueltos = verificacion.chequear_alcance_go(cfg)
+        return
+    guardar_wip(run, f"refactor: cablear simbolos pedidos por el issue en #{run.n}\n\nRefs #{run.n}.")
+    problemas = _verificar_y_controlar(run, antes, base, "cablear simbolos pedidos")
+    if problemas:
+        log(cfg, "cableado: deshago el cableado porque " + "; ".join(problemas))
+        _deshacer(run, punto, "deshacer cableado de simbolos pedidos")
+        run.report.registrar_postproceso(f"cableado: deshice el intento de cablear {nombres} ({'; '.join(problemas)})")
+        return
+    siguen = [x["name"] for x in verificacion.chequear_alcance_go(cfg) if x["name"] in {y["name"] for y in pedidos}]
     run.report.registrar_postproceso(
-        "cableado: pedi a Aider conectar " + nombres + ("; siguen sin uso: " + ", ".join(x["name"] for x in sueltos) if sueltos else "; quedaron cableados")
-    )
-    return sueltos
+        f"cableado: pedi a Aider usar {nombres}" + ("; siguen sin uso: " + ", ".join(siguen) if siguen else "; quedaron en uso"))
+
+
+# Nombre anterior, por si algo externo lo llamaba.
+cablear_simbolos_sueltos = limpiar_simbolos_sin_uso
 
 
 @trazas.etapa_trazada('publicar')
@@ -344,7 +489,7 @@ def etapa_publicar(run: Run) -> None:
         run.report.registrar_etapa("publicar", inicio, time.monotonic() - t0, "sin cambios")
         return
 
-    cablear_simbolos_sueltos(run)
+    limpiar_simbolos_sin_uso(run)
     # Ultimo paso antes del commit y el PR: gofmt -w y comprobar que gofmt -l quede limpio.
     gofmt_problems = postproceso.verificar_gofmt_final(cfg, report=run.report)
     git_ops.commit_cambios(cfg, run.branch, f"wip: formato final del agente local en #{n}\n\nRefs #{n}.")

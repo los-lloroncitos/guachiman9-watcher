@@ -1682,3 +1682,169 @@ class TestCandadoYCarpetaPorIssue(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLimpiezaSimbolosSinUso(Base):
+    """NB: el chequeo de alcance ya no fuerza a cablear simbolos muertos; por defecto los borra (caso #287, 450226b)."""
+
+    _repo = TestFeedbackTitoRonda3._repo
+    _escribir_y_commitear = TestFeedbackTitoRonda3._escribir_y_commitear
+    _init_git_repo_with_origin = TestFeedbackTitoRonda3._init_git_repo_with_origin
+
+    BASE_FF = ("package featureflags\n\ntype Config struct {\n\tMusic bool\n}\n\nvar active Config\n\n"
+               "func Enabled(id string) bool { return active.Music }\n")
+    BASE_MUSIC = ('package main\n\nimport "x/pkg/game/featureflags"\n\nfunc initMusic() {\n'
+                  '\tif !featureflags.Enabled("audio.music") {\n\t\treturn\n\t}\n}\n\nfunc main() { initMusic() }\n')
+    # Estado tipo 8a1c679: TracksForScene (y su helper y campos nuevos) sin uso; initMusic usa MusicEnabled.
+    PR_FF = ("package featureflags\n\nimport \"strings\"\n\ntype Config struct {\n\tMusic  bool\n\tScene  string\n\tTracks []string\n}\n\n"
+             "var active Config\n\nfunc Enabled(id string) bool { return active.Music }\n\n"
+             "func MusicEnabled() bool { return active.Music }\n\n"
+             "func TracksForScene(scene string) []string { return active.tracksForScene(scene) }\n\n"
+             "func (c Config) tracksForScene(scene string) []string {\n\tif !c.MusicEnabled() {\n\t\treturn nil\n\t}\n"
+             "\treturn append(c.Tracks, strings.TrimSpace(c.Scene))\n}\n")
+    PR_TEST = ("package featureflags\n\nimport \"testing\"\n\nfunc TestTracksForScene(t *testing.T) {\n\t_ = TracksForScene(\"menu\")\n}\n\n"
+               "func TestEnabled(t *testing.T) {\n\t_ = Enabled(\"x\")\n}\n")
+    PR_MUSIC = ('package main\n\nimport "x/pkg/game/featureflags"\n\nfunc initMusic() {\n'
+                '\tif !featureflags.MusicEnabled() {\n\t\treturn\n\t}\n}\n\nfunc main() { initMusic() }\n')
+
+    def _armar(self):
+        repo = self._repo({"go.mod": "module x\n\ngo 1.22\n",
+                           "pkg/game/featureflags/featureflags.go": self.BASE_FF,
+                           "cmd/client/music.go": self.BASE_MUSIC})
+        self._escribir_y_commitear(repo, {"pkg/game/featureflags/featureflags.go": self.PR_FF,
+                                         "pkg/game/featureflags/featureflags_test.go": self.PR_TEST,
+                                         "cmd/client/music.go": self.PR_MUSIC})
+        return repo
+
+    def _leer(self, repo, rel):
+        with open(os.path.join(repo, rel), encoding="utf-8") as f:
+            return f.read()
+
+    def test_borra_simbolo_nuevo_sin_uso_con_helpers_campos_tests_e_imports(self):
+        self.runp.stop()
+        try:
+            repo = self._armar()
+            sueltos = agent.chequear_alcance_go(self.cfg)
+            self.assertEqual([s["name"] for s in sueltos], ["TracksForScene"])
+            res = agent.limpieza.borrar_simbolos_nuevos_sin_uso(self.cfg, sueltos)
+            ff = self._leer(repo, "pkg/game/featureflags/featureflags.go")
+            self.assertNotIn("TracksForScene", ff)
+            self.assertNotIn("tracksForScene", ff)
+            self.assertNotIn("Scene", ff)
+            self.assertNotIn("Tracks []", ff)
+            self.assertNotIn("strings", ff)  # import que quedo sin uso
+            self.assertIn("func MusicEnabled()", ff)  # lo usa initMusic: se queda
+            tests = self._leer(repo, "pkg/game/featureflags/featureflags_test.go")
+            self.assertNotIn("TestTracksForScene", tests)
+            self.assertIn("TestEnabled", tests)
+            # El camino que funcionaba no se toca.
+            self.assertEqual(self._leer(repo, "cmd/client/music.go"), self.PR_MUSIC)
+            self.assertIn("TestTracksForScene (pkg/game/featureflags/featureflags_test.go)", res["tests"])
+            subprocess.run(["git", "-C", repo, "commit", "-qam", "limpieza"], check=True)
+            self.assertEqual(agent.chequear_alcance_go(self.cfg), [])
+            vet = subprocess.run(["go", "vet", "./..."], cwd=repo, capture_output=True, text=True)
+            self.assertEqual(vet.returncode, 0, vet.stderr)
+        finally:
+            self.runp.start()
+
+    def test_no_borra_codigo_que_existia_en_la_base(self):
+        self.runp.stop()
+        try:
+            repo = self._armar()
+            # Pedimos borrar Enabled, que existe en la base: no debe tocarlo.
+            agent.limpieza.borrar_simbolos_nuevos_sin_uso(self.cfg, [{"name": "Enabled", "file": "x"}])
+            self.assertIn("func Enabled(", self._leer(repo, "pkg/game/featureflags/featureflags.go"))
+        finally:
+            self.runp.start()
+
+    def test_intencion_por_defecto_borrar_y_cablear_solo_si_lo_piden(self):
+        sep = agent.limpieza.separar_por_intencion
+        sueltos = [{"name": "TracksForScene", "file": "f.go"}, {"name": "NuevoHelper", "file": "f.go"}]
+        issue = {"title": "enhancement(audio): flags", "body": "Agregar flags de musica."}
+        borrar, cablear = sep(sueltos, issue, ["Borrar Roster.Music, Item.Scene, TracksForScene (Config y paquete)"])
+        self.assertEqual([s["name"] for s in borrar], ["TracksForScene", "NuevoHelper"])
+        self.assertEqual(cablear, [])
+        # Solo nombrarlo no alcanza.
+        borrar, cablear = sep(sueltos, {"body": "TracksForScene filtra temas"}, [])
+        self.assertEqual(cablear, [])
+        # Pedir usarlo si.
+        borrar, cablear = sep(sueltos, issue, ["cablear TracksForScene en initMusic"])
+        self.assertEqual([s["name"] for s in cablear], ["TracksForScene"])
+        borrar, cablear = sep(sueltos, {"body": "initMusic debe usar TracksForScene"}, [])
+        self.assertEqual([s["name"] for s in cablear], ["TracksForScene"])
+        # Negacion: no usar.
+        borrar, cablear = sep(sueltos, {"body": "no usar TracksForScene"}, [])
+        self.assertEqual(cablear, [])
+
+    def test_detecta_llamada_previa_reemplazada(self):
+        L = agent.limpieza
+        base = {"cmd/client/music.go": 'package main\n\nfunc initMusic() {\n\t_ = featureflags.Enabled("audio.music")\n}\n'}
+        antes = {"cmd/client/music.go": 'package main\n\nfunc initMusic() {\n\t_ = featureflags.Enabled("audio.music")\n}\n'}
+        despues = {"cmd/client/music.go": 'package main\n\nfunc initMusic() {\n\t_ = featureflags.TracksForScene("menu")\n}\n'}
+        self.assertEqual(L.llamadas_previas_perdidas(antes, despues, base), ["initMusic ya no llama a Enabled"])
+        self.assertEqual(L.llamadas_previas_perdidas(antes, antes, base), [])
+
+    def test_prompts_de_limpieza_y_cableado(self):
+        it = issue(195, ["audio"], title="enhancement(audio): flags")
+        d = agent.prompts.build_delete_unused_prompt(self.cfg, it, [{"name": "TracksForScene", "file": "f.go"}], [])
+        self.assertIn("DELETE", d)
+        self.assertIn("Do NOT make existing code call it", d)
+        w = agent.prompts.build_wiring_prompt(self.cfg, it, [{"name": "TracksForScene", "file": "f.go"}], [])
+        self.assertIn("NEVER replace", w)
+        self.assertIn("TracksForScene", w)
+
+
+    def _run(self, decisions=None):
+        it = issue(195, ["agente", "audio"], title="enhancement(audio): flags")
+        it["body"] = "Agregar flags de musica."
+        run = agent.etapas.Run(self.cfg, it, {}, {"branch": "agente/195-flags", "issue": 195}, dry_run=True, resume=False,
+                               decisions=decisions or [])
+        run.branch = "agente/195-flags"
+        return run
+
+    def test_etapa_borra_y_commitea_refactor_sin_llamar_a_aider(self):
+        self.runp.stop()
+        try:
+            repo = self._armar()
+            run = self._run()
+            with mock.patch.object(agent.verificacion, "verificar", return_value=(True, "$ go test ./... ok")), \
+                 mock.patch.object(agent.aider, "implementar") as aid:
+                quedan = agent.etapas.limpiar_simbolos_sin_uso(run)
+            self.assertEqual(quedan, [])
+            aid.assert_not_called()
+            log = subprocess.run(["git", "-C", repo, "log", "--format=%s"], capture_output=True, text=True).stdout
+            self.assertIn("refactor: eliminar simbolos sin uso", log)
+            self.assertNotIn("cableado de simbolos", log)
+            self.assertNotIn("TracksForScene", self._leer(repo, "pkg/game/featureflags/featureflags.go"))
+            self.assertIn("featureflags.MusicEnabled()", self._leer(repo, "cmd/client/music.go"))
+        finally:
+            self.runp.start()
+
+    def test_etapa_deshace_si_la_verificacion_falla(self):
+        self.runp.stop()
+        try:
+            repo = self._armar()
+            antes = self._leer(repo, "pkg/game/featureflags/featureflags.go")
+            run = self._run()
+            with mock.patch.object(agent.verificacion, "verificar", return_value=(False, "$ go test ./... FAIL")), \
+                 mock.patch.object(agent.aider, "implementar") as aid:
+                agent.etapas.limpiar_simbolos_sin_uso(run)
+            # Aider de prueba no cambia nada: al final el arbol vuelve al estado previo y queda limpio.
+            self.assertEqual(self._leer(repo, "pkg/game/featureflags/featureflags.go"), antes)
+            self.assertEqual(subprocess.run(["git", "-C", repo, "status", "--porcelain"], capture_output=True, text=True).stdout, "")
+            self.assertIsNone(run.failure)
+        finally:
+            self.runp.start()
+
+    def test_etapa_cablea_solo_si_una_decision_lo_pide(self):
+        self.runp.stop()
+        try:
+            self._armar()
+            run = self._run(decisions=["cablear TracksForScene en initMusic"])
+            with mock.patch.object(agent.verificacion, "verificar", return_value=(True, "")), \
+                 mock.patch.object(agent.aider, "implementar") as aid:
+                agent.etapas.limpiar_simbolos_sin_uso(run)
+            self.assertEqual(aid.call_count, 1)
+            self.assertIn("NEVER replace", aid.call_args[0][2])
+        finally:
+            self.runp.start()

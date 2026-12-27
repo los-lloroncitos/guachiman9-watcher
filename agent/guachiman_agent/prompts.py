@@ -186,7 +186,7 @@ def build_prompt(cfg: Config, issue: dict, decisions: list[str] | None = None) -
         "- Do NOT reformat untouched lines or files, and preserve each file's original line endings (CRLF stays CRLF, LF stays LF).",
         "- Only touch files and functions strictly needed for the issue; strictly respect any 'Fuera de alcance' / 'Out of scope' section.",
         "- Do NOT loosen existing validations, error checks, or tests unless the issue explicitly asks for it.",
-        "- Every new exported Go function or method you add MUST be wired up and called from production code (not only from *_test.go).",
+        "- Every new exported Go function or method you add should be used by production code (not only from *_test.go). If a helper ends up unused, DELETE it; never force existing, working code to call it.",
         "- Format touched Go files with standard `gofmt` style.",
         "- Never choose defaults or product values that the issue says Samuel decides ('lo decide Samuel', 'a definir', etc.) unless Samuel's binding decisions are given above; otherwise leave a TODO(Samuel) and report it.",
         "- Add or update Go tests when it makes sense.",
@@ -271,35 +271,66 @@ def build_fix_prompt(cfg: Config, issue: dict, failed_step: str, output: str, fi
 
 def build_wiring_prompt(cfg: Config, issue: dict, unused: list[dict], files: list[str],
                         decisions: list[str] | None = None) -> str:
-    """Prompt de arreglo cuando hay simbolos Go exportados nuevos que el juego no usa.
+    """Prompt para cablear simbolos sin uso SOLO cuando el issue o una decision pide usarlos.
 
-    Le decimos a Aider exactamente que simbolos quedaron sueltos y donde deberian cablearse,
-    porque 'algo no se usa' sin nombres lo lleva a borrar codigo o a agregar mas tests."""
+    Por que es estricto: en el PR #287 el pedido de cableado hizo que Aider conectara
+    TracksForScene (muerta) dentro de initMusic, reemplazando un filtro que funcionaba.
+    Por eso prohibimos reemplazar llamadas existentes y permitimos borrar si no hay lugar seguro."""
     n = issue["number"]
     wiring_points = sugerir_puntos_de_cableado(issue, cfg.repo_dir)
     lines = [
         f"The implementation for issue #{n} ({(issue.get('title') or '').strip()}) compiles and passes tests, "
         "but some NEW exported Go symbols are never used by the game outside *_test.go files.",
-        "A symbol only counts as wired if production code (non-test .go files) that the game actually runs uses it. "
-        "A call from another new symbol that is itself unused does NOT count, and neither do tests.",
+        "The issue or Samuel's decisions explicitly ask for these symbols to be used, so wire them in.",
         "",
-        "## Unwired symbols",
-        *[f"- `{x['name']}` declared in `{x['file']}`" for x in unused],
+        "## Symbols that must be used",
+        *[f"- {x['name']} declared in {x['file']}" for x in unused],
         "",
         "## What to do",
-        "- Wire each symbol into the real game flow so the issue's behavior actually happens when playing.",
-    ]
-    if wiring_points:
-        lines.append("- Likely wiring points for this issue: " + ", ".join(f"`{p}`" for p in wiring_points) + ".")
-    lines += [
-        "- If a symbol is redundant because the game already uses an equivalent one, remove it instead of leaving dead code.",
+        "- Add the missing call so the symbol is used by production code that the game actually runs.",
+        "- NEVER replace, remove or bypass an existing call or code path that already works. "
+        "Only ADD the new usage; keep every existing call exactly as it is.",
+        "- Do not make dead code call other dead code: a call from another unused new symbol does not count.",
+        "- If the only way to use the symbol would be to replace working code, do NOT wire it; leave the working code untouched.",
         "- Do not just add tests or comments that mention the symbol.",
         "- Do NOT reformat untouched lines or change original line endings (CRLF/LF).",
-        "- Keep `go vet ./...`, `go test ./...` and `go build ./cmd/client` passing.",
+        "- Keep go vet ./..., go test ./... and go build ./cmd/client passing.",
+    ]
+    if wiring_points:
+        lines.append("- Likely wiring points for this issue: " + ", ".join(wiring_points) + ".")
+    if decisions:
+        lines += ["", "## Binding decisions from Samuel (MUST keep these applied)", *[f"- {d}" for d in decisions]]
+    if files:
+        lines += ["", "## Files added to chat", *[f"- {f}" for f in files]]
+    lines += ["", "Reply with a short plain-text summary in Spanish (NO raw code or diffs) of what you changed."]
+    return "\n".join(lines)
+
+
+def build_delete_unused_prompt(cfg: Config, issue: dict, unused: list[dict], files: list[str],
+                               decisions: list[str] | None = None) -> str:
+    """Prompt de respaldo: borrar simbolos nuevos sin uso cuando el borrado automatico no alcanzo.
+
+    La regla por defecto es borrar, no cablear: un simbolo nuevo que nadie usa es codigo muerto."""
+    n = issue["number"]
+    lines = [
+        f"The implementation for issue #{n} ({(issue.get('title') or '').strip()}) compiles and passes tests, "
+        "but some NEW Go symbols introduced by this branch are never used by production code.",
+        "Unused new code is dead code. DELETE it. Do NOT make existing code call it.",
+        "",
+        "## Unused new symbols to delete",
+        *[f"- {x['name']} declared in {x['file']}" for x in unused],
+        "",
+        "## What to do",
+        "- Delete each unused symbol, plus new helpers, struct fields, variables and tests that only exist for it.",
+        "- Do NOT add calls to these symbols from existing code, and do NOT replace any existing call with them.",
+        "- Do NOT delete or modify code that already existed on the base branch and is used.",
+        "- Remove imports that become unused.",
+        "- Do NOT reformat untouched lines or change original line endings (CRLF/LF).",
+        "- Keep go vet ./..., go test ./... and go build ./cmd/client passing.",
     ]
     if decisions:
         lines += ["", "## Binding decisions from Samuel (MUST keep these applied)", *[f"- {d}" for d in decisions]]
     if files:
-        lines += ["", "## Files added to chat", *[f"- `{f}`" for f in files]]
+        lines += ["", "## Files added to chat", *[f"- {f}" for f in files]]
     lines += ["", "Reply with a short plain-text summary in Spanish (NO raw code or diffs) of what you changed."]
     return "\n".join(lines)
