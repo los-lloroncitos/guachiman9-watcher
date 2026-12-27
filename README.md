@@ -895,6 +895,67 @@ python3 tools/encolar_decisiones.py --issue 203 --pr 292 --sha 80a9fc5 --decisio
 Al encolar, la herramienta dice qué ronda será esa entrada y si va a correr sola, a pausarse
 (necesita `--aprobado-samuel`) o a chocar con el tope duro.
 
+### Terminar el PR solo: diff mínimo, capturas y salir de borrador (r13)
+
+Antes, si el agente detectaba un cambio visual, abría el PR en borrador con "Pendiente de capturas"
+y una persona tenía que sacar las capturas con `scripts/pr-shots.sh`, limpiar cambios de espacios,
+completar la plantilla y sacarlo de borrador. Pasó en el PR #292 (issue #203). Desde r13 el agente
+hace esos pasos fijos al final de cada corrida que deja un PR, también después de cada ronda de la
+cola de decisiones.
+
+```mermaid
+flowchart TD
+    A["etapa_publicar: push y PR<br/>(borrador si hay cambio visual u otro pendiente)"] --> B["pasos mecánicos<br/>(cuerpo-pr si una decisión lo pidió)"]
+    B --> C["1. Diff mínimo: en cada .go modificado,<br/>restaurar desde la base los hunks que solo<br/>cambian espacios o líneas en blanco"]
+    C --> D{"¿gofmt, vet, test<br/>y build siguen OK?"}
+    D -->|no| E["deshacer la limpieza"]
+    D -->|sí| F["commit y push de la limpieza"]
+    E --> G
+    F --> G{"¿cambio visual?"}
+    G -->|no| J
+    G -->|sí| H["2. Elegir 1 a 3 escenarios de hudshot<br/>(los que agrega o toca el diff; si no, los más parecidos al issue)<br/>y capturarlos bajo xvfb"]
+    H --> I{"3. Control: ¿la captura cambia respecto<br/>de la base? (mismo escenario, o el más<br/>parecido si es nuevo)"}
+    I -->|no o falla la captura| K["queda en borrador<br/>con el motivo exacto"]
+    I -->|sí| U["subir con scripts/pr-shots.sh<br/>a la rama pr-shots"]
+    U --> J["4. Reescribir el cuerpo con la plantilla<br/>del PR, con las capturas incrustadas"]
+    J --> L["5. Esperar el CI del head<br/>(hasta AGENT_TERMINAR_CI_MIN, 20 min)"]
+    L --> M{"¿CI verde y sin pendientes?"}
+    M -->|sí| N["gh pr ready: sale de borrador"]
+    M -->|no| K
+```
+
+- **Diff mínimo** (`diff_minimo.py`): alinea la base y la versión actual con `difflib` y mira cada bloque
+  cambiado. Si el bloque desaparece al ignorar espacios (`-w`) y líneas en blanco (`--ignore-blank-lines`),
+  vuelve a como estaba en la base. Después corre gofmt y la verificación; si algo se rompe, deshace la limpieza.
+  En #292 deja `gameplay.go` igual que el arreglo manual (`843aa22`).
+- **Escenarios** (`capturas.py`): lee `go run ./cmd/hudshot -list`. Primero usa los escenarios cuyo
+  `Name: "..."` agrega el diff, después los que el diff toca, y si no hay ninguno, los que más se parecen
+  al título del issue y a los archivos tocados. Máximo 3.
+- **Control de la captura**: en #292 el escenario `steer-notice` existía pero `DrawHUDShot` no dibujaba el
+  aviso. El agente renderiza también los escenarios desde `origin/main` en un worktree aparte. Si el escenario
+  ya existía, lo compara con el mismo escenario en la base; si es nuevo, con el escenario de la base más parecido.
+  Si cambian menos de `AGENT_CAPTURA_MIN_PIXELES` (4000) píxeles, la captura no muestra el cambio: queda en
+  borrador y el cuerpo explica por qué. En #292 el escenario roto daba 0 píxeles y el arreglado 6157.
+- **Plantilla**: el cuerpo se reescribe con las secciones de `.github/pull_request_template.md` y las capturas
+  en "Capturas / clip". Si una decisión pidió un cuerpo con `cuerpo-pr:`, se respeta ese texto y solo se
+  cambian las capturas.
+- **Salir de borrador**: espera el CI del head. Sale de borrador solo si está verde y no queda ningún pendiente
+  (verificación en rojo, capturas fallidas o que no muestran el cambio, alcance incompleto, formato, decisiones
+  abiertas o pasos mecánicos fallidos). Si el CI queda en rojo o no termina a tiempo, queda en borrador con el motivo.
+  Nunca mergea y no comenta.
+- Las capturas tardan unos 3 minutos por PR con cambio visual (hay que renderizar la base completa para comparar).
+
+Variables nuevas (todas opcionales, con estos valores por defecto):
+
+| Variable | Default | Qué hace |
+|---|---|---|
+| `AGENT_TERMINAR_PR` | `true` | Prende la etapa final. En `false`, el agente se comporta como r12. |
+| `AGENT_DIFF_MINIMO` | `true` | Limpieza de hunks de solo espacios. |
+| `AGENT_CAPTURAS` | `true` | Capturas automáticas. En `false`, un cambio visual queda en borrador por falta de capturas. |
+| `AGENT_CAPTURAS_MAX` | `3` | Máximo de capturas por PR (1 a 3). |
+| `AGENT_CAPTURA_MIN_PIXELES` | `4000` | Píxeles distintos mínimos contra la base para aceptar una captura. |
+| `AGENT_TERMINAR_CI_MIN` | `CI_WAIT_MINUTES` (20) | Espera máxima del CI antes de decidir. |
+
 ### Pruebas
 
 ```bash

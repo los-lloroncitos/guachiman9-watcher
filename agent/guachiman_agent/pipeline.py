@@ -4,7 +4,7 @@ Este archivo existe para que cualquiera (por ejemplo, alumnos de AI Engineering)
 entender el flujo completo sin bucear en 2.500 líneas: cada paso delega en `etapas.py`."""
 from __future__ import annotations
 
-from . import candado, checkpoints, config, etapas, git_ops, github, mecanicos, prompts
+from . import candado, checkpoints, config, etapas, git_ops, github, mecanicos, prompts, terminar
 from .checkpoints import Interrupted
 from .config import AgentError, Config, LABEL_DOING, LABEL_FAIL, SafetyError, log, now_local, redact, tail
 
@@ -100,6 +100,12 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
         # 3. Siempre dejamos reporte Markdown (data/agent/runs/) y resumen final, incluso ante cortes.
         # Despues de publicar: el cuerpo pedido se escribe al final, asi el pipeline no lo pisa.
         mecanicos.finalizar_cuerpo_pr(run)
+        # r13: despues de publicar (y de las rondas de la cola, que pasan por aca) terminamos el PR:
+        # diff minimo, capturas, plantilla y salir de borrador si el CI esta verde.
+        try:
+            terminar.etapa_terminar_pr(run)
+        except Exception as e:
+            log(cfg, f"terminar: error inesperado, dejo el PR como esta: {redact(repr(e))[:200]}")
         etapas.finalizar_reporte(run)
         etapas.resumen_final(run)
 

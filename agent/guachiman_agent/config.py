@@ -133,6 +133,16 @@ class Config:
         self.max_rondas_auto = self.rondas_blando
         # Lo completa cola_decisiones mientras corre una entrada, para que el reporte diga de donde vino.
         self.origen_corrida: dict | None = None
+        # r13: etapa final que termina el PR solo (diff minimo, capturas, plantilla, salir de borrador).
+        self.terminar_pr = env_bool("AGENT_TERMINAR_PR", True)
+        self.diff_minimo = env_bool("AGENT_DIFF_MINIMO", True)
+        self.capturas_auto = env_bool("AGENT_CAPTURAS", True)
+        self.capturas_max = max(1, min(3, env_int("AGENT_CAPTURAS_MAX", 3)))
+        # Pixeles distintos minimos contra la linea de base para aceptar que una captura muestra el cambio.
+        # En #292 el escenario roto diferia en 2280 pixeles (texto del debug) y el arreglado en 10077.
+        self.captura_min_pixeles = env_int("AGENT_CAPTURA_MIN_PIXELES", 4000)
+        # Espera maxima del CI del head antes de decidir si sale de borrador.
+        self.terminar_ci_min = env_int("AGENT_TERMINAR_CI_MIN", self.ci_wait_min)
 
     @property
     def tz(self) -> ZoneInfo:

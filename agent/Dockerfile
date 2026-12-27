@@ -21,6 +21,8 @@ RUN apt-get update \
       libgl1-mesa-dev libxi-dev libxcursor-dev libxrandr-dev \
       libxinerama-dev libwayland-dev libxkbcommon-dev \
       xvfb xauth libgl1-mesa-dri \
+ # r13: el agente saca solo las capturas del PR con xvfb-run + go run ./cmd/hudshot,
+ # asi que necesita xvfb, xauth y el driver GL por software (libgl1-mesa-dri), ya instalados arriba.
  # g++: el repo compila un puente en C++ (pkg/engine/collision/vhacd/bridge.cpp) con CGO.
       g++ pkg-config \
  && rm -rf /var/lib/apt/lists/*

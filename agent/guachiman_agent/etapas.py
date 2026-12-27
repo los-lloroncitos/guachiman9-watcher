@@ -544,6 +544,7 @@ def etapa_publicar(run: Run) -> None:
         "unused_exports": unused_exports,
         "touched_files": touched,
     }
+    run.pr_meta = pr_meta  # r13: la etapa final reescribe el cuerpo con estos datos y las capturas
     draft = (run.failure is not None) or bool(draft_reasons)
     hard_fail = (run.failure is not None) or bool(unused_exports) or bool(format_warnings) or bool(gofmt_problems)
     motivo_borrador = (

@@ -142,6 +142,8 @@ class Base(unittest.TestCase):
         self.envp = mock.patch.dict(os.environ, {
             "DATA_DIR": self.tmp.name, "AGENT_MODEL": "openai/test-model",
             "OPENAI_API_KEY": "clave-secreta-de-prueba", "AGENT_SMOKE": "false",
+            # r13: la etapa final espera el CI real; los tests viejos la apagan y los nuevos la prueban aparte.
+            "AGENT_TERMINAR_PR": "false",
         })
         self.envp.start()
         self.cfg = agent.Config()
@@ -2268,3 +2270,137 @@ class TestEncolarDecisiones(unittest.TestCase):
         out = self.correr("--ver")
         self.assertIn("historial de rondas del PR #292", out)
         self.assertIn("ronda 1: 5 decision(es)", out)
+
+
+# ---------------------------------------------------------------- r13: terminar PRs solo
+
+def _png_rgb(path, w, h, pixel):
+    """Escribe un PNG RGB de 8 bits; pixel(x, y) devuelve (r, g, b)."""
+    import struct, zlib
+    filas = b"".join(b"\x00" + b"".join(bytes(pixel(x, y)) for x in range(w)) for y in range(h))
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    data = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(filas)) + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+class TestDiffMinimo(unittest.TestCase):
+    def test_restaura_hunk_de_solo_espacios_y_conserva_cambios_reales(self):
+        from guachiman_agent.diff_minimo import quitar_hunks_cosmeticos
+        base = "var a bool\nvar b bool\n\nvar carModelMinY float32         // fondo\n\nfunc f() {\n}\n"
+        actual = "var a bool\nvar b bool\n\n\nvar carModelMinY float32 // fondo\n\nfunc f() {\n\tx()\n}\n"
+        limpio, n = quitar_hunks_cosmeticos(base, actual)
+        self.assertEqual(n, 1)
+        self.assertIn("var carModelMinY float32         // fondo", limpio)
+        self.assertNotIn("\n\n\nvar carModelMinY", limpio)
+        self.assertIn("\tx()", limpio)
+
+    def test_no_toca_cambios_de_codigo(self):
+        from guachiman_agent.diff_minimo import quitar_hunks_cosmeticos, hunk_solo_espacios
+        base = "a := 1\n"
+        actual = "a := 2\n"
+        limpio, n = quitar_hunks_cosmeticos(base, actual)
+        self.assertEqual((limpio, n), (actual, 0))
+        self.assertFalse(hunk_solo_espacios(["a := 1\n"], ["a := 2\n"]))
+        self.assertTrue(hunk_solo_espacios(["\n", "x  y\n"], ["x y\n"]))
+
+
+ESCENARIOS = {
+    "kill-feed": "Kill feed arriba a la derecha",
+    "steer-notice": "Aviso de DIRECCIÓN INVERTIDA abajo al centro",
+    "invert-tags": "Línea de controles con Invertir dirección",
+    "pause-defaults": "Menú de pausa",
+}
+
+
+class TestEleccionEscenarios(unittest.TestCase):
+    def test_elige_escenario_agregado_por_el_diff(self):
+        from guachiman_agent.capturas import elegir_escenarios
+        diff = ('+++ b/cmd/client/screens/hudshot.go\n@@ -451,6 +451,12 @@\n'
+                '+\t{\n+\t\tName: "steer-notice",\n+\t\tDesc: "Aviso",\n')
+        elegidos, _ = elegir_escenarios(diff, ESCENARIOS, set(ESCENARIOS) - {"steer-notice"},
+                                        {"title": "aviso"}, [])
+        self.assertEqual(elegidos, ["steer-notice"])
+
+    def test_sin_escenario_en_el_diff_usa_parecido_al_issue(self):
+        from guachiman_agent.capturas import elegir_escenarios
+        elegidos, motivo = elegir_escenarios(
+            "+++ b/cmd/client/screens/killfeed.go\n+\tdrawKillFeed()\n", ESCENARIOS, set(ESCENARIOS),
+            {"title": "fix: kill feed tapado"}, ["cmd/client/screens/killfeed.go"], maximo=1)
+        self.assertEqual(elegidos, ["kill-feed"])
+        self.assertIn("parecidos", motivo)
+
+    def test_respeta_el_maximo(self):
+        from guachiman_agent.capturas import elegir_escenarios
+        diff = "".join(f'+++ b/cmd/client/screens/hudshot.go\n+\t\tName: "{n}",\n'
+                       for n in ["kill-feed", "steer-notice", "invert-tags", "pause-defaults"])
+        elegidos, _ = elegir_escenarios(diff, ESCENARIOS, set(), {"title": "x"}, [], maximo=3)
+        self.assertEqual(len(elegidos), 3)
+
+
+class TestControlCapturas(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _img(self, nombre, marca):
+        from guachiman_agent.capturas import leer_png
+        p = os.path.join(self.tmp.name, nombre)
+        # Fondo gris; si marca > 0, un rectangulo claro de marca x 20 pixeles (el "aviso").
+        _png_rgb(p, 80, 40, lambda x, y: (250, 250, 250) if (marca and 10 <= x < 10 + marca and 25 <= y < 35) else (90, 80, 70))
+        return leer_png(p)
+
+    def test_lector_png_coincide_con_los_pixeles(self):
+        img = self._img("a.png", 10)
+        self.assertEqual(img[0:2], (80, 40))
+        self.assertEqual(img[2][(27 * 80 + 12) * 3:(27 * 80 + 12) * 3 + 3], bytes((250, 250, 250)))
+
+    def test_escenario_nuevo_que_no_muestra_nada_falla(self):
+        from guachiman_agent.capturas import revisar_captura
+        base = {"hud": self._img("base.png", 0)}
+        roto = self._img("roto.png", 0)
+        res = revisar_captura("steer-notice", roto, None, base, 50)
+        self.assertFalse(res["ok"])
+        self.assertIn("no muestra el cambio", res["motivo"])
+
+    def test_escenario_nuevo_con_el_aviso_pasa(self):
+        from guachiman_agent.capturas import revisar_captura
+        base = {"hud": self._img("base.png", 0)}
+        bien = self._img("bien.png", 10)
+        self.assertTrue(revisar_captura("steer-notice", bien, None, base, 50)["ok"])
+
+    def test_escenario_existente_igual_a_la_base_falla(self):
+        from guachiman_agent.capturas import revisar_captura
+        base = self._img("base.png", 10)
+        igual = self._img("igual.png", 10)
+        self.assertFalse(revisar_captura("kill-feed", igual, base, {}, 50)["ok"])
+        distinto = self._img("dist.png", 30)
+        self.assertTrue(revisar_captura("kill-feed", distinto, base, {}, 50)["ok"])
+
+
+class TestDecisionListo(unittest.TestCase):
+    def test_verde_sin_pendientes_sale_de_borrador(self):
+        from guachiman_agent.terminar import decidir_listo
+        self.assertTrue(decidir_listo("success", [])[0])
+
+    def test_pendientes_o_ci_no_verde_queda_en_borrador(self):
+        from guachiman_agent.terminar import decidir_listo
+        ok, motivo = decidir_listo("success", ["cambio visual: la captura no muestra el cambio"])
+        self.assertFalse(ok)
+        self.assertIn("no muestra el cambio", motivo)
+        self.assertFalse(decidir_listo("failure", [])[0])
+        self.assertIn("rojo", decidir_listo("failure", [])[1])
+        self.assertFalse(decidir_listo("timeout", [])[0])
+        self.assertFalse(decidir_listo("pending", [])[0])
+
+    def test_reemplaza_seccion_capturas(self):
+        from guachiman_agent.terminar import reemplazar_seccion_capturas
+        body = "## Capturas / clip\nPendiente de capturas\n\n## Assets\nSin assets nuevos.\n"
+        nuevo = reemplazar_seccion_capturas(body, "![x](url)")
+        self.assertIn("![x](url)", nuevo)
+        self.assertNotIn("Pendiente de capturas", nuevo)
+        self.assertIn("## Assets", nuevo)
