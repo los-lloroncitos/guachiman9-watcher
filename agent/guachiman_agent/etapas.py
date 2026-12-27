@@ -70,6 +70,17 @@ class Run:
         return stage_done(self.cp, stage)
 
 
+def autor_de_las_decisiones(cfg: Config) -> str:
+    """Quien escribio las decisiones que se estan aplicando.
+
+    Por que: si la corrida vino de la cola, las decisiones son de quien las encolo (casi siempre
+    Tito), no de Samuel. En el PR #295 el log decia "decision(es) de Samuel" aunque el autor era tito."""
+    origen = getattr(cfg, "origen_corrida", None) or {}
+    if origen.get("origen") == "cola":
+        return str(origen.get("autor") or "tito")
+    return "Samuel"
+
+
 def cp_summary(run: Run) -> str:
     return run.cp.get("aider_summary", "")
 
@@ -150,7 +161,8 @@ def etapa_implementar(run: Run) -> bool:
         run.report.registrar_etapa("implementar", inicio, time.monotonic() - t0, "retomado (ya hecho)" if ok else "sin cambios")
         return ok
     try:
-        out = aider.implementar(
+        # r13.2: si Aider no edita nada, se reintenta una vez pidiendo bloques SEARCH/REPLACE.
+        out = aider.implementar_con_reintento_si_no_edita(
             cfg, run.issue, prompts.build_prompt(cfg, run.issue, decisions=run.decisions),
             run.deadline, "implementacion", report=run.report,
         )
@@ -205,14 +217,28 @@ def etapa_aplicar_decisiones(run: Run) -> bool:
     git_ops.asegurar_en_rama(cfg, run.branch)
     ctx_files = archivos_contexto_decisiones(cfg, run.issue)
     msg = prompts.build_decision_prompt(cfg, run.issue, run.decisions, ctx_files)
-    log(cfg, f"continuo sobre la rama '{run.branch}' aplicando {len(run.decisions)} decision(es) de Samuel")
-    out = aider.implementar(cfg, run.issue, msg, run.deadline, "decisiones", files=ctx_files, report=run.report)
+    autor = autor_de_las_decisiones(cfg)
+    log(cfg, f"continuo sobre la rama '{run.branch}' aplicando {len(run.decisions)} decision(es) de {autor}")
+    # Pasos mecanicos (borrar, ejecutable) pueden haber dejado cambios antes de llamar a Aider:
+    # esos no cuentan como ediciones de Aider, pero tampoco se pierden.
+    antes = set(git_ops.changed_files(cfg))
+    out = aider.implementar_con_reintento_si_no_edita(cfg, run.issue, msg, run.deadline, "decisiones",
+                                                     files=ctx_files, report=run.report)
     cp["aider_summary"] = aider.summarize_aider(out, run.issue)
     (cp.get("stages") or {}).pop("tests_run", None)
     cp["fix_iterations"] = 0
     save_checkpoint(cfg, cp, run.dry_run)
-    guardar_wip(run, f"feat: aplicar decisiones de Samuel en #{run.n}\n\nRefs #{run.n}.")
-    ok = git_ops.hay_trabajo(cfg)
+    # r13.2: miramos si ESTA ronda dejo cambios sin commitear. Antes se usaba hay_trabajo(), que
+    # tambien es verdadero por los commits que el PR ya tenia: por eso una ronda con 0 archivos
+    # modificados seguia a verificar, pushear y terminar como si hubiera aplicado las decisiones.
+    editados = set(git_ops.changed_files(cfg))
+    guardar_wip(run, f"feat: aplicar decisiones de {autor} en #{run.n}\n\nRefs #{run.n}.")
+    if not editados and not antes:
+        run.decisiones_sin_cambios = True
+        run.report.registrar_etapa("aplicar_decisiones", inicio, time.monotonic() - t0,
+                                   "sin cambios (Aider no edito nada, ni al reintentar)")
+        return False
+    ok = bool(editados) or git_ops.hay_trabajo(cfg)
     run.report.registrar_etapa("aplicar_decisiones", inicio, time.monotonic() - t0, "OK" if ok else "sin cambios")
     return ok
 
@@ -251,7 +277,8 @@ def etapa_verificar(run: Run) -> None:
         log(cfg, f"le paso a Aider la salida de '{paso}' para que lo corrija (intento {fixes}/{cfg.max_fix_iterations})")
         msg = prompts.build_fix_prompt(cfg, run.issue, paso, out, fix_files)
         try:
-            aider.implementar(cfg, run.issue, msg, run.deadline, f"fix-{fixes}", files=fix_files, report=run.report)
+            aider.implementar_con_reintento_si_no_edita(cfg, run.issue, msg, run.deadline, f"fix-{fixes}",
+                                                       files=fix_files, report=run.report)
         except AgentError as e:
             log(cfg, f"el intento de arreglo {fixes} fallo: {e.reason}")
             postproceso.postprocesar_cambios_aider(cfg, report=run.report)
@@ -631,6 +658,29 @@ def sin_cambios(run: Run, motivo: str) -> None:
 
 
 @trazas.etapa_trazada('rescate')
+def decisiones_sin_cambios(run: Run, motivo: str) -> None:
+    """Salida de una ronda de decisiones en la que Aider no edito ningun archivo (ni al reintentar).
+
+    A diferencia de sin_cambios(), NO pone agente:fallo ni comenta en el issue: el PR sigue como
+    estaba y las decisiones quedan pendientes en la cola para que otra corrida las reintente.
+    Deja el checkpoint terminado para que la proxima corrida no lo "retome" como trabajo a medias,
+    y le saca agente:en-curso para que el issue se pueda volver a tomar."""
+    cfg = run.cfg
+    autor = autor_de_las_decisiones(cfg)
+    log(cfg, f"issue #{run.n}: las decisiones de {autor} NO se aplicaron: {motivo}. "
+             f"No hago push, no termino el PR y la ronda no cuenta; las decisiones quedan pendientes")
+    github.set_labels(cfg, run.n, [], [LABEL_DOING], run.dry_run)
+    run.cp["status"] = "decisiones_sin_cambios"
+    run.cp["failure_reason"] = motivo
+    save_checkpoint(cfg, run.cp, run.dry_run)
+    run.result = "decisiones_sin_cambios"
+    run.report.registrar_postproceso(
+        f"decisiones de {autor} sin aplicar: {motivo}. No se hizo push, no se corrio la etapa de terminar "
+        f"el PR y la ronda no cuenta; las decisiones siguen pendientes.")
+    if run.dry_run:
+        run.would = f"no hubiera hecho push ni terminado el PR ({motivo})"
+
+
 def rescatar(run: Run, motivo: str, log_text: str = "") -> None:
     """Ante un corte (señal, timeout o error), guarda el checkpoint e intenta dejar un PR borrador.
 

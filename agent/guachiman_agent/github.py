@@ -187,7 +187,9 @@ def buscar_issue(cfg: Config, only: int | None = None, dry_run: bool = False,
             decs = cargar_decisiones_samuel(cfg, n, decisions)
             if decs and n in with_pr:
                 branch = with_pr[n][0]
-                log(cfg, f"issue #{n}: ya tiene PR abierto en rama '{branch}' y hay {len(decs)} decision(es) de Samuel; "
+                # Si la corrida vino de la cola, el autor es quien encolo (por ejemplo Tito), no Samuel.
+                autor = (getattr(cfg, "origen_corrida", None) or {}).get("autor") or "Samuel"
+                log(cfg, f"issue #{n}: ya tiene PR abierto en rama '{branch}' y hay {len(decs)} decision(es) de {autor}; "
                          f"continuo sobre ese PR para aplicarlas")
                 retomables.append({**it, "_resume": True, "_continue_branch": branch})
                 continue

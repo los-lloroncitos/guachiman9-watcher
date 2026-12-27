@@ -202,7 +202,8 @@ def es_retomable(cfg: Config, number: int, dry_run: bool = False) -> bool:
     if not cp or not cp.get("stages"):
         return False
     status = cp.get("status")
-    if status in ("done", "sin_cambios"):
+    # r13.2: "decisiones_sin_cambios" tampoco se retoma: la proxima ronda de la cola vuelve a aplicar las decisiones.
+    if status in ("done", "sin_cambios", "decisiones_sin_cambios"):
         return False
     if status == "failed" and (stage_done(cp, "done") or cp.get("pr")):
         return False

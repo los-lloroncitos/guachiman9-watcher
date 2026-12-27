@@ -33,7 +33,8 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
     checkpoints.save_checkpoint(cfg, cp, dry_run)
 
     if continue_branch:
-        log(cfg, f"continuo el PR existente del issue #{n} en rama '{continue_branch}' con decisiones de Samuel (intento {cp['attempts']})")
+        log(cfg, f"continuo el PR existente del issue #{n} en rama '{continue_branch}' con decisiones de "
+                 f"{etapas.autor_de_las_decisiones(cfg)} (intento {cp['attempts']})")
     elif resume:
         log(cfg, f"retomo el issue #{n} desde la etapa '{checkpoints.ultima_etapa(cp)}' (intento {cp['attempts']})")
 
@@ -69,7 +70,10 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
             run.resultados_mecanicos = resultados_mec
             if resultados_mec:
                 hubo_cambios = hubo_cambios or git_ops.hay_trabajo(cfg)
-        if not hubo_cambios:
+        if not hubo_cambios and continue_branch and getattr(run, "decisiones_sin_cambios", False):
+            # r13.2: ronda de decisiones sin ninguna edicion: salida distinta, sin push ni agente:fallo.
+            etapas.decisiones_sin_cambios(run, "Aider no modifico ningun archivo, ni siquiera al reintentar")
+        elif not hubo_cambios:
             etapas.sin_cambios(run, "Aider no modifico ningun archivo")
         else:
             etapas.etapa_verificar(run)
@@ -103,12 +107,17 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
         # r13: despues de publicar (y de las rondas de la cola, que pasan por aca) terminamos el PR:
         # diff minimo, capturas, plantilla y salir de borrador si el CI esta verde.
         try:
-            terminar.etapa_terminar_pr(run)
+            if run.result == "decisiones_sin_cambios":
+                log(cfg, "terminar: la ronda de decisiones no dejo cambios; no toco el PR")
+            else:
+                terminar.etapa_terminar_pr(run)
         except Exception as e:
             log(cfg, f"terminar: error inesperado, dejo el PR como esta: {redact(repr(e))[:200]}")
         etapas.finalizar_reporte(run)
         etapas.resumen_final(run)
 
+    # r13.2: la cola de decisiones lee esto para saber si la ronda quedo sin cambios.
+    cfg.resultado_corrida = run.result
     return run.result in ("pr_listo", "dry_run")
 
 

@@ -956,6 +956,30 @@ Variables nuevas (todas opcionales, con estos valores por defecto):
 | `AGENT_CAPTURA_MIN_PIXELES` | `4000` | Píxeles distintos mínimos contra la base para aceptar una captura. |
 | `AGENT_TERMINAR_CI_MIN` | `CI_WAIT_MINUTES` (20) | Espera máxima del CI antes de decidir. |
 
+### Rondas de decisiones sin cambios (r13.2)
+
+En la ronda 1 del PR #295 el modelo contestó con un resumen en prosa de los cambios, sin ningún bloque
+SEARCH/REPLACE. Aider no modificó nada ("Aider termino [decisiones]: 0 archivo(s) modificado(s)"), pero la
+rama del PR ya tenía commits, así que el agente siguió como si hubiera trabajado: verificó, pusheó la misma
+rama, terminó el PR y sacó las decisiones de la cola. Además gastó una de las rondas automáticas, y el log
+decía "decisiones de Samuel" aunque el autor era Tito.
+
+Desde r13.2:
+
+- **Un reintento exigiendo ediciones:** si la etapa de decisiones, la implementación o un arreglo termina con
+  0 archivos modificados, Aider se llama **una vez más** con el mismo prompt más una instrucción que exige
+  editar los archivos con bloques SEARCH/REPLACE y no limitarse a describir los cambios.
+- **Si el reintento tampoco edita nada** (etapa de decisiones): no hay push, no corre la etapa de terminar el
+  PR, la ronda no cuenta (se deshace el INCR de g9:rondas:<pr> y se saca su anotación del historial) y la
+  entrada **queda en la cola**. El resultado de la corrida es decisiones_sin_cambios, que no pone
+  agente:fallo, y queda escrito en el log y en el reporte de la corrida.
+- **Corte contra loops:** cada corrida vacía suma en g9:sincambios:<pr> (JSON con la huella de la entrada y
+  la cantidad de veces). Tras 2 corridas seguidas sin cambios de la misma entrada, se pausa igual que la
+  pausa del tope blando: deja un reporte pausa-cola-*-sin-cambios-*.md en data/agent/runs/, avisa una sola
+  vez y sigue con otros issues. Para reintentar se vuelven a encolar las decisiones: la entrada nueva
+  reemplaza a la vieja.
+- **Autor real:** los logs de la ronda nombran al autor de la entrada de la cola (por ejemplo Tito), no siempre a Samuel.
+
 ### Pruebas
 
 ```bash

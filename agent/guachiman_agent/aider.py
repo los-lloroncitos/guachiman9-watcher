@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 
-from . import config
+from . import config, prompts
 from .config import AgentError, Config, Deadline, log, now_local, redact, tail
 from .git_ops import changed_files
 from .postproceso import postprocesar_cambios_aider
@@ -167,6 +167,31 @@ def implementar(cfg: Config, issue: dict, message: str, deadline: Deadline, inte
     log(cfg, f"Aider termino [{intento}]: {len(changed)} archivo(s) modificado(s)"
              + (f": {', '.join(changed[:10])}" if changed else ""))
     return out
+
+
+
+def implementar_con_reintento_si_no_edita(cfg: Config, issue: dict, message: str, deadline: Deadline,
+                                          intento: str, files: list[str] | None = None, report=None) -> str:
+    """Llama a Aider y, si no modifico ningun archivo, lo reintenta UNA sola vez.
+
+    Por que: en el PR #295 (ronda 1 de decisiones de Tito) el modelo contesto con un resumen
+    en prosa de lo que "habia cambiado", sin ningun bloque SEARCH/REPLACE. Aider no tenia nada
+    que aplicar y el log dijo "0 archivo(s) modificado(s)". Muchas veces el modelo si edita
+    cuando se le pide explicitamente que use bloques de edicion, asi que el reintento agrega
+    esa instruccion al mismo prompt. Si el reintento tampoco edita, devolvemos igual y quien
+    llamo decide que hacer (la etapa de decisiones no da la ronda por buena)."""
+    out = implementar(cfg, issue, message, deadline, intento, files=files, report=report)
+    if changed_files(cfg):
+        return out
+    if deadline.remaining() <= 60:
+        log(cfg, f"Aider [{intento}] no modifico ningun archivo, pero queda muy poco tiempo: no reintento")
+        return out
+    log(cfg, f"Aider [{intento}] no modifico ningun archivo (quizas solo describio los cambios): "
+             f"reintento UNA vez pidiendo que edite con bloques SEARCH/REPLACE")
+    if report is not None:
+        report.registrar_postproceso(f"Aider [{intento}] no modifico archivos: reintento pidiendo bloques de edicion")
+    return implementar(cfg, issue, prompts.con_instruccion_de_editar(message), deadline,
+                       f"{intento}-reintento", files=files, report=report)
 
 
 

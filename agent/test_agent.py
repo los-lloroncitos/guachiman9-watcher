@@ -291,7 +291,9 @@ class TestCiclo(Base):
     def test_aider_no_cambia_nada(self):
         self.world.issues = [issue(10, ["agente"])]
         self.world.aider_changes = False
+        self.world.aider_fix_changes = False  # r13.2: tampoco el reintento con bloques de edicion cambia nada
         agent.run_cycle(self.cfg)
+        self.assertEqual(self.world.aider_calls, 2)  # implementacion + un reintento
         self.assertEqual(self.world.gh_calls("pr", "create"), [])
         self.assertEqual(self.world.gh_calls("issue", "comment"), [])
         edits = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
@@ -484,6 +486,7 @@ class TestFallas(Base):
     def test_sin_cambios_no_abre_pr(self):
         self.world.issues = [issue(10, ["agente"])]
         self.world.aider_changes = False
+        self.world.aider_fix_changes = False  # r13.2: tampoco el reintento con bloques de edicion cambia nada
         agent.run_cycle(self.cfg)
         self.assertEqual(self.world.gh_calls("pr", "create"), [])
         self.assertEqual(self.world.git_calls("push"), [])
@@ -685,7 +688,7 @@ class TestArreglosReales(Base):
         self.world.aider_fix_changes = False
         agent.run_cycle(self.cfg)
         aider_calls = [c for c in self.world.calls if c[0] == "aider"]
-        self.assertEqual(len(aider_calls), 2)  # implementacion + fix-1 (no gasta fix-2)
+        self.assertEqual(len(aider_calls), 3)  # implementacion + fix-1 + reintento de fix-1 (no gasta fix-2)
         creates = self.world.gh_calls("pr", "create")
         self.assertEqual(len(creates), 1)
         self.assertIn("--draft", creates[0])
@@ -1880,6 +1883,17 @@ class RedisFalso:
         if op == "INCR":
             self.datos[args[1]] = str(int(self.datos.get(args[1]) or 0) + 1)
             return int(self.datos[args[1]])
+        if op == "DECR":
+            self.datos[args[1]] = str(int(self.datos.get(args[1]) or 0) - 1)
+            return int(self.datos[args[1]])
+        if op == "SET":
+            self.datos[args[1]] = args[2]
+            return "OK"
+        if op == "DEL":
+            return 1 if self.datos.pop(args[1], None) is not None else 0
+        if op == "RPOP":
+            lista = self.datos.get(args[1], [])
+            return lista.pop() if lista else None
         raise AssertionError(f"comando no simulado: {op}")
 
 
@@ -1893,7 +1907,7 @@ def entrada_cola(issue=185, pr=291, sha="179adb8", decisiones=None, creado="2026
     return json.dumps(d, ensure_ascii=False)
 
 
-class TestColaDecisiones(Base):
+class ColaHelpers:
     def setUp(self):
         super().setUp()
         from guachiman_agent import cola_decisiones
@@ -1929,6 +1943,7 @@ class TestColaDecisiones(Base):
         with mock.patch.object(self.cola, "cliente_desde_config", return_value=self.redis):
             agent.run_cycle(self.cfg, polling=True)
 
+class TestColaDecisiones(ColaHelpers, Base):
     def test_entrada_valida_corre_como_decision_y_sale_de_la_cola(self):
         self.encolar()
         self.correr_polling()
@@ -2416,3 +2431,103 @@ class TestRunTimeout(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- r13.2: rondas de decisiones sin cambios
+
+class TestRondaSinCambios(ColaHelpers, Base):
+    # Reusa los ayudantes de la cola sin heredar sus tests.
+    encolar = TestColaDecisiones.encolar
+    pendientes = TestColaDecisiones.pendientes
+    correr_polling = TestColaDecisiones.correr_polling
+    logs_cola = TestColaDecisiones.logs_cola
+
+    """PR #295: Aider contesto con prosa, sin bloques de edicion, y la ronda se dio por buena."""
+
+    def setUp(self):
+        ColaHelpers.setUp(self)
+        # El PR ya tiene commits propios: antes eso hacia que "hubo cambios" fuera verdadero.
+        self.world.committed = True
+        self.world.aider_changes = False
+        self.world.aider_fix_changes = False
+
+    def prompts_aider(self):
+        textos = []
+        for c in self.world.calls:
+            if c[0] == "aider":
+                with open(c[c.index("--message-file") + 1], encoding="utf-8") as f:
+                    textos.append(f.read())
+        return textos
+
+    def logs_agente(self):
+        partes = []
+        for f in sorted(os.listdir(self.cfg.logs_dir)):
+            if f.startswith("agente-") and f.endswith(".log"):
+                with open(os.path.join(self.cfg.logs_dir, f), encoding="utf-8") as fh:
+                    partes.append(fh.read())
+        return "\n".join(partes)
+
+    def test_reintenta_una_vez_pidiendo_bloques_de_edicion(self):
+        self.encolar(decisiones=["arreglar la ficha", "agregar el deslizamiento"])
+        self.correr_polling()
+        prompts_vistos = self.prompts_aider()
+        self.assertEqual(len(prompts_vistos), 2, "tenia que reintentar UNA vez")
+        self.assertNotIn("SEARCH/REPLACE edit blocks", prompts_vistos[0])
+        self.assertIn("SEARCH/REPLACE edit blocks", prompts_vistos[1])
+        self.assertIn("arreglar la ficha", prompts_vistos[1], "el reintento conserva las decisiones")
+
+    def test_reintento_que_edita_sigue_normal(self):
+        self.world.aider_fix_changes = True  # el reintento si edita
+        self.encolar()
+        self.correr_polling()
+        self.assertEqual(self.world.aider_calls, 2)
+        self.assertEqual(self.pendientes(), [], "la ronda aplico cambios: la entrada sale de la cola")
+        self.assertEqual(self.redis.comando("GET", "g9:rondas:291"), "1")
+        self.assertTrue(self.world.git_calls("push"))
+
+    def test_segundo_intento_sin_cambios_deja_la_entrada_y_no_cuenta_la_ronda(self):
+        self.encolar()
+        self.correr_polling()
+        self.assertEqual(len(self.pendientes()), 1, "las decisiones quedan pendientes")
+        self.assertIn(self.redis.comando("GET", "g9:rondas:291"), (None, "0"), "la ronda no cuenta")
+        self.assertEqual(self.redis.comando("LRANGE", "g9:rondas_hist:291", "0", "-1"), [])
+        self.assertEqual(self.world.git_calls("push"), [], "no se pushea")
+        self.assertEqual(self.world.gh_calls("pr", "edit"), [], "no se toca el PR")
+        agregados = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
+        self.assertFalse(any("--add-label agente:fallo" in e for e in agregados), "la primera vez no pone agente:fallo")
+        self.assertEqual(self.world.gh_calls("pr", "ready"), [])
+        runs = [f for f in os.listdir(self.cfg.runs_dir) if f.startswith("issue-185-")]
+        self.assertEqual(len(runs), 1)
+        with open(os.path.join(self.cfg.runs_dir, runs[0]), encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("decisiones_sin_cambios", md)
+        self.assertIn("sin aplicar", md)
+        self.assertEqual(agent.load_checkpoint(self.cfg, 185)["status"], "decisiones_sin_cambios")
+        self.assertIn("queda en la cola para reintentar", self.logs_agente())
+
+    def test_dos_corridas_vacias_pausan_la_entrada_y_avisan_una_vez(self):
+        self.encolar()
+        self.correr_polling()   # corrida vacia 1
+        self.correr_polling()   # corrida vacia 2: pausa
+        self.assertEqual(len(self.pendientes()), 1)
+        pausas = [f for f in os.listdir(self.cfg.runs_dir) if f.startswith("pausa-cola-") and "sin-cambios" in f]
+        self.assertEqual(len(pausas), 1)
+        llamadas = self.world.aider_calls
+        logs = self.logs_cola(self.correr_polling)   # ya pausada: no vuelve a llamar a Aider
+        self.assertEqual(self.world.aider_calls, llamadas)
+        self.assertEqual(sum("pausado:" in m and "sin que Aider modificara" in m for m in logs), 0,
+                         "el aviso de la pausa ya se dio al llegar a la segunda corrida vacia")
+        self.logs_cola(self.correr_polling)
+        pausas = [f for f in os.listdir(self.cfg.runs_dir) if f.startswith("pausa-cola-") and "sin-cambios" in f]
+        self.assertEqual(len(pausas), 1, "no repite el reporte")
+        agregados = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
+        self.assertFalse(any("--add-label agente:fallo" in e for e in agregados))
+        self.assertIn(self.redis.comando("GET", "g9:rondas:291"), (None, "0"))
+
+    def test_log_usa_el_autor_de_la_entrada(self):
+        self.world.aider_changes = True
+        self.encolar()  # autor tito
+        self.correr_polling()
+        logs = self.logs_agente()
+        self.assertIn("aplicando 1 decision(es) de tito", logs)
+        self.assertNotIn("decision(es) de Samuel", logs)

@@ -17,6 +17,8 @@ Claves en Redis:
   g9:rondas_hist:<pr>     lista con cuantas decisiones tuvo cada ronda automatica de ese PR
                           (JSON {ronda, decisiones, sha_revisado, creado}); sirve para medir progreso
   g9:descartes            lista con las entradas descartadas y el motivo (registro de descartes)
+  g9:sincambios:<pr>      (r13.2) JSON {huella, veces}: cuantas corridas seguidas de la MISMA entrada
+                          terminaron sin que Aider editara ningun archivo
 
 Topes de rondas (r12), por numero de ronda N que le tocaria a la entrada:
   N <= blando (3)              corre sola
@@ -42,6 +44,9 @@ CLAVE_INDICE = "g9:decisiones:indice"
 PREFIJO_RONDAS = "g9:rondas:"
 PREFIJO_HISTORIAL = "g9:rondas_hist:"
 CLAVE_DESCARTES = "g9:descartes"
+PREFIJO_SIN_CAMBIOS = "g9:sincambios:"
+# r13.2: tras esta cantidad de corridas seguidas sin cambios para la misma entrada, se pausa.
+MAX_CORRIDAS_SIN_CAMBIOS = 2
 
 # Resultados posibles de decidir_ronda (ver esa funcion).
 AUTO = "auto"                    # dentro del tope blando
@@ -322,6 +327,97 @@ def anotar_pausa(cfg: Config, entrada: dict, huella: str, ronda: int, blando: in
         log(cfg, f"cola: no pude anotar la pausa avisada: {e}")
 
 
+# ---------------------------------------------------------------- Rondas sin cambios (r13.2)
+
+def leer_sin_cambios(cliente, pr: int) -> dict:
+    """Cuantas corridas seguidas sin cambios lleva la entrada anotada para este PR."""
+    crudo = cliente.comando("GET", f"{PREFIJO_SIN_CAMBIOS}{pr}")
+    try:
+        dato = json.loads(crudo) if crudo else {}
+    except (TypeError, ValueError):
+        dato = {}
+    return dato if isinstance(dato, dict) else {}
+
+
+def corridas_sin_cambios(cliente, pr: int, huella: str) -> int:
+    """Corridas seguidas sin cambios de ESTA entrada. Si la anotada es otra entrada, cuenta 0."""
+    dato = leer_sin_cambios(cliente, pr)
+    if dato.get("huella") != huella:
+        return 0
+    try:
+        return int(dato.get("veces") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def anotar_sin_cambios(cliente, pr: int, huella: str, veces: int) -> None:
+    cliente.comando("SET", f"{PREFIJO_SIN_CAMBIOS}{pr}", json.dumps({"huella": huella, "veces": veces}))
+
+
+def borrar_sin_cambios(cliente, pr: int) -> None:
+    cliente.comando("DEL", f"{PREFIJO_SIN_CAMBIOS}{pr}")
+
+
+def devolver_ronda(cliente, pr: int, ronda: int) -> None:
+    """Deshace la reserva de la ronda: la corrida no aplico nada, asi que no debe contar.
+
+    Por que: la ronda se reserva con INCR ANTES de correr. Si Aider no edito nada, gastarla
+    acercaria el PR al tope sin haber avanzado (en #295 se gasto asi la ronda 1)."""
+    cliente.comando("DECR", f"{PREFIJO_RONDAS}{pr}")
+    # Sacamos tambien la anotacion del historial de esa ronda, para no falsear la medida de progreso.
+    hist = cliente.comando("LRANGE", f"{PREFIJO_HISTORIAL}{pr}", "0", "-1") or []
+    if hist:
+        try:
+            ultimo = json.loads(hist[-1])
+        except (TypeError, ValueError):
+            ultimo = {}
+        if isinstance(ultimo, dict) and ultimo.get("ronda") == ronda:
+            cliente.comando("RPOP", f"{PREFIJO_HISTORIAL}{pr}")
+
+
+def anotar_pausa_sin_cambios(cfg: Config, entrada: dict, huella: str, veces: int) -> None:
+    """Reporte Markdown de la pausa por corridas sin cambios, con el mismo formato que la pausa del tope blando."""
+    n, pr = entrada.get("issue"), entrada.get("pr")
+    cuando = now_local(cfg)
+    autor = entrada.get("autor") or "tito"
+    decisiones = [str(d) for d in (entrada.get("decisiones") or [])]
+    lineas = [
+        f"# Pausa de la cola de decisiones — Issue #{n} / PR #{pr}",
+        "",
+        f"- **Cuándo:** {cuando.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"- **Autor de las decisiones:** {autor}",
+        f"- **SHA revisado:** `{str(entrada.get('sha_revisado') or '')[:7]}`",
+        f"- **Corridas seguidas sin cambios:** {veces}",
+        "- **Motivo:** pausado: Aider no modificó ningún archivo (ni al reintentar pidiendo bloques "
+        "SEARCH/REPLACE) en " + str(veces) + " corridas seguidas. La ronda no se contó y el PR no se tocó.",
+        "- **Qué hacer:** revisar el log de Aider de esas corridas. Para reintentar, volver a encolar estas "
+        "decisiones (la entrada nueva reemplaza a esta y arranca la cuenta de cero).",
+        "",
+        "## Decisiones en espera",
+        "",
+    ] + [f"{i}. {d}" for i, d in enumerate(decisiones, 1)] + [""]
+    try:
+        os.makedirs(cfg.runs_dir, exist_ok=True)
+        nombre = f"pausa-cola-issue-{n}-pr-{pr}-sin-cambios-{cuando.strftime('%Y%m%d-%H%M%S')}.md"
+        with open(os.path.join(cfg.runs_dir, nombre), "w", encoding="utf-8") as f:
+            f.write("\n".join(lineas))
+    except OSError as e:
+        log(cfg, f"cola: no pude escribir el reporte de la pausa por falta de cambios: {e}")
+    # Misma lista de avisadas que la pausa del tope blando, con un sufijo para no confundirlas.
+    try:
+        os.makedirs(cfg.agent_dir, exist_ok=True)
+        try:
+            with open(_archivo_pausas_avisadas(cfg), encoding="utf-8") as f:
+                avisadas = list(json.load(f) or [])
+        except (OSError, ValueError):
+            avisadas = []
+        avisadas.append(f"{huella}:sin-cambios")
+        with open(_archivo_pausas_avisadas(cfg), "w", encoding="utf-8") as f:
+            json.dump(avisadas[-200:], f)
+    except OSError as e:
+        log(cfg, f"cola: no pude anotar la pausa avisada: {e}")
+
+
 # ---------------------------------------------------------------- Procesar una entrada
 
 def procesar_entrada(cfg: Config, cliente, entrada: dict, lock) -> str:
@@ -373,6 +469,17 @@ def procesar_entrada(cfg: Config, cliente, entrada: dict, lock) -> str:
         registrar_descarte(cfg, cliente, entrada, f"tope duro de {duro} rondas automaticas alcanzado")
         return "tope"
 
+    # r13.2: si esta misma entrada ya tuvo MAX_CORRIDAS_SIN_CAMBIOS corridas seguidas sin ediciones,
+    # la pausamos igual que la pausa del tope blando: no corre, no falla y avisa una sola vez.
+    huella = huella_entrada(entrada)
+    vacias = corridas_sin_cambios(cliente, pr, huella)
+    if vacias >= MAX_CORRIDAS_SIN_CAMBIOS:
+        if not pausa_ya_avisada(cfg, f"{huella}:sin-cambios"):
+            log(cfg, f"cola: {etiqueta}: pausado: {vacias} corridas seguidas sin que Aider modificara archivos; "
+                     f"la entrada queda en la cola y espera revision (para reintentar, reencolar las decisiones)")
+            anotar_pausa_sin_cambios(cfg, entrada, huella, vacias)
+        return "pausada"
+
     if decision == PAUSA:
         # No fallamos ni descartamos: la entrada queda en la cola esperando el OK de Samuel.
         # Avisamos una sola vez por entrada para no llenar el log cada 15 minutos.
@@ -401,6 +508,7 @@ def procesar_entrada(cfg: Config, cliente, entrada: dict, lock) -> str:
     # El reporte de la corrida lee esto para contar que vino de la cola y que ronda es.
     cfg.origen_corrida = {"origen": "cola", "pr": pr, "sha_revisado": sha, "ronda": ronda, "tope": blando, "duro": duro, "motivo_auto": motivo_auto,
                           "autor": entrada.get("autor") or "tito"}
+    cfg.resultado_corrida = ""
     try:
         github.ensure_labels(cfg, False)
         from .pipeline import _procesar_issue_puntual
@@ -416,9 +524,29 @@ def procesar_entrada(cfg: Config, cliente, entrada: dict, lock) -> str:
     finally:
         cfg.origen_corrida = None
 
+    if getattr(cfg, "resultado_corrida", "") == "decisiones_sin_cambios":
+        # Paso 1: la ronda no aplico nada, asi que devolvemos la ronda reservada.
+        devolver_ronda(cliente, pr, ronda)
+        # Paso 2: contamos esta corrida vacia para esta entrada.
+        vacias = corridas_sin_cambios(cliente, pr, huella) + 1
+        anotar_sin_cambios(cliente, pr, huella, vacias)
+        # Paso 3: la entrada NO sale de la cola; una corrida posterior la reintenta.
+        if vacias >= MAX_CORRIDAS_SIN_CAMBIOS:
+            log(cfg, f"cola: {etiqueta}: Aider tampoco modifico archivos en la corrida sin cambios numero {vacias}; "
+                     f"la ronda {ronda} no cuenta, la entrada queda en la cola y desde ahora queda PAUSADA")
+            if not pausa_ya_avisada(cfg, f"{huella}:sin-cambios"):
+                anotar_pausa_sin_cambios(cfg, entrada, huella, vacias)
+            return "pausada"
+        log(cfg, f"cola: {etiqueta}: Aider no modifico ningun archivo (corrida sin cambios {vacias} de "
+                 f"{MAX_CORRIDAS_SIN_CAMBIOS}); la ronda {ronda} no cuenta y la entrada queda en la cola para reintentar")
+        # "corrida" solo significa que este ciclo ya hizo un trabajo pesado: termina aca y reintenta en el proximo.
+        return "corrida"
+
     if not termino:
         log(cfg, f"cola: {etiqueta}: la corrida no llego a ejecutarse; la entrada queda en la cola")
         return "pendiente"
+    if vacias:
+        borrar_sin_cambios(cliente, pr)  # la ronda aplico cambios: la cuenta de corridas vacias vuelve a cero
     quitar_entrada(cliente, entrada)
     log(cfg, f"cola: {etiqueta}: ronda {ronda} terminada; saque la entrada de la cola")
     return "corrida"

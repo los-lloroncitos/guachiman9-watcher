@@ -334,3 +334,20 @@ def build_delete_unused_prompt(cfg: Config, issue: dict, unused: list[dict], fil
         lines += ["", "## Files added to chat", *[f"- {f}" for f in files]]
     lines += ["", "Reply with a short plain-text summary in Spanish (NO raw code or diffs) of what you changed."]
     return "\n".join(lines)
+
+
+# r13.2: instruccion extra para cuando Aider respondio solo con prosa y no edito nada.
+INSTRUCCION_EDITAR_ARCHIVOS = """
+
+## IMPORTANT: you must edit the files now
+Your previous reply did not modify any file: you only described the changes in prose.
+This time you MUST apply every requested change by editing the repository files with
+SEARCH/REPLACE edit blocks (the diff edit format), one block per change.
+Do NOT just describe, list or summarize the changes. Do NOT answer with a plan.
+If a decision needs a new file, create it with an edit block too.
+"""
+
+
+def con_instruccion_de_editar(message: str) -> str:
+    """Devuelve el mismo prompt con la instruccion extra que exige bloques de edicion."""
+    return message.rstrip() + "\n" + INSTRUCCION_EDITAR_ARCHIVOS
