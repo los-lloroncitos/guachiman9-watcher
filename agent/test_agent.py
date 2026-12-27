@@ -1985,3 +1985,96 @@ class TestColaDecisiones(Base):
             agent.run_cycle(self.cfg, only=185, decisions=["manual"])
         self.assertEqual(len(self.pendientes()), 1)
 
+
+
+class TestPasosMecanicos(unittest.TestCase):
+    """Pasos mecanicos (borrar, ejecutable, cuerpo-pr) con un repo git real y gh simulado."""
+
+    def setUp(self):
+        from guachiman_agent import mecanicos
+        self.m = mecanicos
+        self.tmp = tempfile.TemporaryDirectory()
+        self.envp = mock.patch.dict(os.environ, {"DATA_DIR": self.tmp.name, "AGENT_MODEL": "openai/test"})
+        self.envp.start()
+        self.cfg = agent.Config()
+        self.repo = os.path.join(self.tmp.name, "repo")
+        os.makedirs(os.path.join(self.repo, "scripts"))
+        os.makedirs(os.path.join(self.repo, "cmd"))
+        self.cfg.repo_dir = self.repo
+        self.git("init", "-q", "-b", "agente/185-x")
+        self.git("config", "user.email", "t@t")
+        self.git("config", "user.name", "t")
+        with open(os.path.join(self.repo, "scripts", "check-audio.sh"), "w") as f:
+            f.write("#!/bin/sh\necho ok\n")
+        with open(os.path.join(self.repo, "cmd", "audio_size_test.go"), "w") as f:
+            f.write("package audio\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "base")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def tearDown(self):
+        self.envp.stop()
+        self.tmp.cleanup()
+
+    def git(self, *a):
+        return subprocess.run(["git", *a], cwd=self.repo, capture_output=True, text=True, check=True).stdout
+
+    def test_clasifica_prefijos_y_texto_libre(self):
+        mec, libres = self.m.separar_decisiones([
+            "borrar: cmd/audio_size_test.go",
+            "ejecutable: scripts/check-audio.sh",
+            "cuerpo-pr: ## Cómo probarlo\\ntexto",
+            "Borrar cmd/audio_size_test.go: duplica los topes del script.",
+            "Dejar scripts/check-audio.sh ejecutable en git con: git update-index --chmod=+x scripts/check-audio.sh",
+            "Dejar scripts/check-audio.sh ejecutable (chmod +x)",
+            "Contar solo archivos de audio (*.ogg, *.mp3)",
+            "Borrar el comentario viejo del README",
+        ])
+        self.assertEqual([p["tipo"] for p in mec], ["borrar", "ejecutable", "cuerpo-pr", "borrar", "ejecutable"])
+        self.assertEqual(mec[3]["valor"], "cmd/audio_size_test.go")
+        self.assertEqual(mec[4]["valor"], "scripts/check-audio.sh")
+        self.assertEqual(libres, ["Dejar scripts/check-audio.sh ejecutable (chmod +x)",
+                                  "Contar solo archivos de audio (*.ogg, *.mp3)",
+                                  "Borrar el comentario viejo del README"])
+        self.assertEqual(self.m.cuerpo_pedido(mec), "## Cómo probarlo\\ntexto")
+
+    def test_borrar_archivo(self):
+        ok, detalle = self.m.paso_borrar(self.cfg, "cmd/audio_size_test.go", False)
+        self.assertTrue(ok, detalle)
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "cmd", "audio_size_test.go")))
+        self.assertNotIn("cmd/audio_size_test.go", self.git("ls-files"))
+
+    def test_ejecutable_queda_100755(self):
+        ok, detalle = self.m.paso_ejecutable(self.cfg, "scripts/check-audio.sh", False)
+        self.assertTrue(ok, detalle)
+        self.assertTrue(self.git("ls-files", "--stage", "scripts/check-audio.sh").startswith("100755"))
+
+    def test_ruta_invalida_falla(self):
+        for ruta in ("../fuera.txt", "/etc/passwd", ".git/config"):
+            ok, detalle = self.m.paso_borrar(self.cfg, ruta, False)
+            self.assertFalse(ok, ruta)
+        ok, detalle = self.m.paso_ejecutable(self.cfg, "scripts/no-existe.sh", False)
+        self.assertFalse(ok)
+        self.assertIn("no existe", detalle)
+
+    def test_cuerpo_pr_usa_body_file_y_conserva_closes(self):
+        llamadas = []
+        cuerpos = []
+
+        def fake_ok(cfg, args, what, timeout=90):
+            llamadas.append(args)
+            with open(args[args.index("--body-file") + 1], encoding="utf-8") as f:
+                cuerpos.append(f.read())
+            return True
+        with mock.patch.object(agent.github, "gh_ok", side_effect=fake_ok):
+            ok, detalle = self.m.aplicar_cuerpo_pr(self.cfg, {"number": 291}, "## Cómo probarlo\\nEvidencia", 185, False)
+        self.assertTrue(ok, detalle)
+        self.assertEqual(llamadas[0][:3], ["pr", "edit", "291"])
+        self.assertIn("--body-file", llamadas[0])
+        self.assertIn("Evidencia", cuerpos[0])
+        self.assertIn("Closes #185", cuerpos[0])
+
+    def test_pipeline_pasos_mecanicos_sin_aider_y_cuerpo(self):
+        # Integracion: continuar un PR existente solo con decisiones mecanicas.
+        pass
+

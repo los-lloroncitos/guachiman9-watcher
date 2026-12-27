@@ -771,6 +771,47 @@ en la próxima vuelta (hasta 15 minutos, en horario activo). Los demás labels l
 gh issue edit N -R los-lloroncitos/guachiman9 --add-label agente
 ```
 
+### Pasos mecánicos pedidos en decisiones (sin modelo)
+
+Aider solo edita el contenido de archivos. No puede borrar un archivo del repo, cambiar el modo
+ejecutable que guarda git (100644/100755) ni reescribir el cuerpo del PR. En el PR #291 tres pedidos
+de Tito quedaron sin hacer por eso. Ahora una decisión puede pedir **pasos mecánicos** que el pipeline
+ejecuta él mismo (`agent/guachiman_agent/mecanicos.py`), tanto con `--decision` como desde la cola.
+
+Formato (prefijo al principio de la decisión):
+
+| Decisión | Qué hace el pipeline |
+|---|---|
+| `borrar: <ruta>` | `git rm <ruta>` |
+| `ejecutable: <ruta>` | `git update-index --chmod=+x <ruta>` y comprueba que quede 100755 |
+| `cuerpo-pr: <markdown>` | `gh pr edit <PR> --body-file <archivo>` con el cuerpo entero pedido (agrega `Closes #<issue>` si falta) |
+
+También reconoce frases libres comunes y las convierte en pasos mecánicos, sin pasarlas a Aider:
+`Borrar <ruta> ...` al principio de la decisión, y `chmod +x <ruta>` o `update-index --chmod=+x <ruta>`.
+El resto de las decisiones sigue siendo texto libre para Aider.
+
+```mermaid
+flowchart TD
+    D["decisiones (--decision o cola)"] --> C{"¿prefijo borrar:/ejecutable:/cuerpo-pr:<br/>o frase libre reconocida?"}
+    C -->|no| A["Aider: texto libre"]
+    C -->|sí, archivos| V{"¿ruta dentro del repo<br/>y archivo existe?"}
+    V -->|sí| M1["antes de Aider: git rm /<br/>update-index --chmod=+x + commit"]
+    V -->|no| F["registrar FALLO en el reporte"]
+    A --> M2["después de Aider: repetir borrar/ejecutable<br/>por si el modelo lo deshizo"]
+    M1 --> M2
+    M2 --> P["verificar + publicar/actualizar el PR"]
+    P --> B{"¿hay cuerpo-pr?"}
+    B -->|sí| W["gh pr edit --body-file<br/>(el pipeline no vuelve a meter<br/>'Decisiones de Samuel aplicadas')"]
+    B -->|no| Z["fin"]
+    W --> Z
+    F --> I["PR en borrador: trabajo incompleto<br/>+ label agente:fallo"]
+```
+
+- Las rutas se validan: relativas, dentro del repo, sin `..` ni `.git`. Para `ejecutable`, el archivo tiene que existir en la rama.
+- Si un paso mecánico falla, queda como `FALLO` en el reporte de la corrida (sección «Pasos mecánicos»), el PR pasa a borrador como trabajo incompleto y el issue recibe `agente:fallo`.
+- Si solo hay decisiones mecánicas sobre un PR existente, no se llama a Aider.
+- Cuando hay una decisión `cuerpo-pr`, el cuerpo generado no incluye la sección «Decisiones de Samuel aplicadas», y si el PR no toca archivos `.go` tampoco pone los pasos genéricos de `go test` / `go run ./cmd/client`. Después se reemplaza por el cuerpo pedido.
+
 ### Cola de decisiones de Tito (feedback automático)
 
 Antes, cuando Tito revisaba un PR del agente y pedía cambios, alguien tenía que copiar sus

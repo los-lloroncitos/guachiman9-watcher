@@ -7,7 +7,7 @@ from __future__ import annotations
 import os
 import time
 
-from . import aider, checkpoints, config, git_ops, github, limpieza, postproceso, prompts, reporte, trazas, verificacion
+from . import aider, checkpoints, config, git_ops, github, limpieza, mecanicos, postproceso, prompts, reporte, trazas, verificacion
 from .checkpoints import (
     Interrupted,
     STAGES,
@@ -537,6 +537,8 @@ def etapa_publicar(run: Run) -> None:
         "flaky_tests": run.flaky_tests,
         "env_failures": run.env_failures,
         "applied_decisions": run.decisions,
+        # Si una decision pide reescribir el cuerpo, no listamos las decisiones ni pasos genericos.
+        "cuerpo_pedido": mecanicos.cuerpo_pedido(getattr(run, "pasos_mecanicos", []) or []) is not None,
         "visual_files": visual_files,
         "open_decisions": open_decisions,
         "unused_exports": unused_exports,

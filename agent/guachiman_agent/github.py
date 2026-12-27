@@ -251,7 +251,7 @@ def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict |
             visual_files: list[str] | None = None, open_decisions: list[str] | None = None,
             unused_exports: list[dict] | None = None, touched_files: list[str] | None = None,
             env_failures: list[str] | None = None, applied_decisions: list[str] | None = None,
-            replaced_prs: list[int] | None = None) -> str:
+            replaced_prs: list[int] | None = None, cuerpo_pedido: bool = False) -> str:
     """Cuerpo del PR siguiendo la plantilla oficial del equipo (.github/pull_request_template.md).
 
     Si `failure` o `draft_reasons` vienen, explica claramente por que quedo en borrador."""
@@ -309,10 +309,23 @@ def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict |
         "## Por qué",
         f"Resuelve el issue #{n}: {title}.",
         "",
-        "## Cómo probarlo (2 minutos)",
-        "1. Ejecutar `go test ./...` en el repo.",
-        "2. Correr el cliente (`go run ./cmd/client`) en el modo/escena correspondiente al issue.",
-        f"3. Verificar los criterios de aceptacion del issue #{n}.",
+    ]
+    # Si una decision pide el cuerpo del PR y el cambio no toca Go, los pasos genericos
+    # de go test / go run no aplican (caso #291: solo scripts y workflow).
+    toca_go = any(f.endswith(".go") for f in touched_files)
+    if cuerpo_pedido and not toca_go:
+        lines += [
+            "## Cómo probarlo",
+            f"Verificar los criterios de aceptacion del issue #{n} sobre los archivos tocados.",
+        ]
+    else:
+        lines += [
+            "## Cómo probarlo (2 minutos)",
+            "1. Ejecutar `go test ./...` en el repo.",
+            "2. Correr el cliente (`go run ./cmd/client`) en el modo/escena correspondiente al issue.",
+            f"3. Verificar los criterios de aceptacion del issue #{n}.",
+        ]
+    lines += [
         "",
         "## Capturas / clip",
         capturas_txt,
@@ -341,7 +354,7 @@ def pr_body(cfg: Config, issue: dict, summary: str, branch: str, failure: dict |
             "- Tests de entorno del contenedor (fallan solo dentro del contenedor del agente; el CI de GitHub decide): "
             + ", ".join(f"`{t}`" for t in env_failures)
         )
-    if applied_decisions:
+    if applied_decisions and not cuerpo_pedido:
         lines += ["- Decisiones de Samuel aplicadas:"]
         lines += [f"  - {d}" for d in applied_decisions]
     if summary:
@@ -424,6 +437,7 @@ def abrir_o_actualizar_pr(cfg: Config, issue: dict, branch: str, summary: str, d
         env_failures=meta.get("env_failures"),
         applied_decisions=meta.get("applied_decisions"),
         replaced_prs=meta.get("replaced_prs"),
+        cuerpo_pedido=bool(meta.get("cuerpo_pedido")),
     )
     tipo = "borrador" if draft else "listo para revision"
     if dry_run:

@@ -4,7 +4,7 @@ Este archivo existe para que cualquiera (por ejemplo, alumnos de AI Engineering)
 entender el flujo completo sin bucear en 2.500 líneas: cada paso delega en `etapas.py`."""
 from __future__ import annotations
 
-from . import candado, checkpoints, config, etapas, git_ops, github, prompts
+from . import candado, checkpoints, config, etapas, git_ops, github, mecanicos, prompts
 from .checkpoints import Interrupted
 from .config import AgentError, Config, LABEL_DOING, LABEL_FAIL, SafetyError, log, now_local, redact, tail
 
@@ -37,17 +37,38 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
     elif resume:
         log(cfg, f"retomo el issue #{n} desde la etapa '{checkpoints.ultima_etapa(cp)}' (intento {cp['attempts']})")
 
+    # 1b. Decisiones mecanicas (borrar, ejecutable, cuerpo-pr): las hace el pipeline, no Aider.
+    # A Aider solo le llegan las decisiones de texto libre.
+    pasos_mecanicos, decs_libres = mecanicos.separar_decisiones(decs)
+    if pasos_mecanicos:
+        log(cfg, f"issue #{n}: {len(pasos_mecanicos)} decision(es) mecanica(s) y {len(decs_libres)} de texto libre para Aider")
+
     # 2. Ejecutar las etapas en orden: reclamar -> rama -> implementar/decisiones -> verificar -> publicar.
-    run = etapas.Run(cfg, issue, state, cp, dry_run, resume, decisions=decs)
+    run = etapas.Run(cfg, issue, state, cp, dry_run, resume, decisions=decs_libres)
+    run.pasos_mecanicos = pasos_mecanicos
+    run.report.decisiones_mecanicas = [p["origen"] for p in pasos_mecanicos]
     try:
         etapas.etapa_reclamar(run, restart=restart, continue_branch=continue_branch)
         etapas.etapa_preparar_rama(run, continue_branch=continue_branch)
 
-        hubo_cambios = (
-            etapas.etapa_aplicar_decisiones(run)
-            if continue_branch else
-            etapas.etapa_implementar(run)
-        )
+        # Antes de Aider: asi Aider trabaja sobre el arbol ya corregido (por ejemplo, sin el archivo borrado).
+        resultados_mec = mecanicos.aplicar_pasos_de_archivos(cfg, pasos_mecanicos, dry_run, run.branch) if pasos_mecanicos else []
+
+        if continue_branch and not decs_libres and pasos_mecanicos:
+            # Solo hay pasos mecanicos: no gastamos una llamada al modelo.
+            log(cfg, f"issue #{n}: solo hay decisiones mecanicas; no llamo a Aider")
+            hubo_cambios = git_ops.hay_trabajo(cfg) or mecanicos.cuerpo_pedido(pasos_mecanicos) is not None
+        elif continue_branch:
+            hubo_cambios = etapas.etapa_aplicar_decisiones(run)
+        else:
+            hubo_cambios = etapas.etapa_implementar(run)
+
+        # Despues de Aider: si el modelo recreo un archivo borrado o perdio el modo, lo volvemos a aplicar.
+        if pasos_mecanicos:
+            resultados_mec = mecanicos.aplicar_pasos_de_archivos(cfg, pasos_mecanicos, dry_run, run.branch)
+            run.resultados_mecanicos = resultados_mec
+            if resultados_mec:
+                hubo_cambios = hubo_cambios or git_ops.hay_trabajo(cfg)
         if not hubo_cambios:
             etapas.sin_cambios(run, "Aider no modifico ningun archivo")
         else:
@@ -77,6 +98,8 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
         etapas.rescatar(run, f"error inesperado: {redact(repr(e))[:200]}")
     finally:
         # 3. Siempre dejamos reporte Markdown (data/agent/runs/) y resumen final, incluso ante cortes.
+        # Despues de publicar: el cuerpo pedido se escribe al final, asi el pipeline no lo pisa.
+        mecanicos.finalizar_cuerpo_pr(run)
         etapas.finalizar_reporte(run)
         etapas.resumen_final(run)
 

@@ -5,6 +5,13 @@ Uso (desde la carpeta del repo, en el box):
   python3 tools/encolar_decisiones.py --issue 185 --pr 291 --sha 179adb8 \
       --decision "primera decision" --decision "segunda decision"
 
+Decisiones mecanicas (las ejecuta el pipeline sin modelo, no van a Aider):
+  --decision "borrar: <ruta>"          borra el archivo con git rm
+  --decision "ejecutable: <ruta>"      deja el archivo ejecutable en git (git update-index --chmod=+x)
+  --decision "cuerpo-pr: <markdown>"   reemplaza el cuerpo entero del PR (gh pr edit --body-file)
+Tambien se reconocen frases libres como "Borrar <ruta> ..." o "... update-index --chmod=+x <ruta>".
+El resto de las decisiones es texto libre y se le pasa a Aider.
+
 Lee las credenciales de secrets/upstash.env (UPSTASH_REDIS_REST_URL y UPSTASH_REDIS_REST_TOKEN).
 Nunca imprime el token. Solo usa la biblioteca estandar.
 """
@@ -60,7 +67,7 @@ def comando(url: str, token: str, *args) -> object:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Encola decisiones de Tito para el agente de Guachiman9.")
+    ap = argparse.ArgumentParser(description="Encola decisiones de Tito para el agente de Guachiman9.", epilog=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--issue", type=int, required=True, help="numero del issue que resolvio el agente")
     ap.add_argument("--pr", type=int, required=True, help="numero del PR revisado")
     ap.add_argument("--sha", required=True, help="commit (SHA) del PR que reviso Tito")

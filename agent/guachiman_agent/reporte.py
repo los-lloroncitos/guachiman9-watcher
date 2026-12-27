@@ -55,6 +55,8 @@ class RunReport:
         self.trace_url: str = ''   # link a la traza en Phoenix (solo si las trazas estan activas)
         self.replaced_prs: list[int] = []   # PRs anteriores del mismo issue que este PR reemplaza
         # Si la corrida la disparo la cola de decisiones de Tito: {pr, sha_revisado, ronda, tope, autor}
+        self.decisiones_mecanicas: list[str] = []
+        self.pasos_mecanicos: list[dict] = []
         self.origen_cola: dict | None = dict(issue["_origen_cola"]) if issue.get("_origen_cola") else None
 
     def registrar_etapa_inicio(self, etapa: str) -> None:
@@ -202,6 +204,14 @@ def renderizar_reporte_md(cfg: Config, report: RunReport) -> str:
                   "Reemplaza a " + ", ".join(f"#{p}" for p in report.replaced_prs)
                   + (" (en dry-run no se cerro ninguno)." if report.mode == "dry-run"
                      else ": PRs anteriores del agente para el mismo issue, cerrados sin comentarios.")]
+
+    if report.decisiones_mecanicas or report.pasos_mecanicos:
+        lines += ["", "## Pasos mecánicos (sin modelo)", ""]
+        if report.pasos_mecanicos:
+            for r in report.pasos_mecanicos:
+                lines.append(f"- {'OK' if r.get('ok') else 'FALLO'}: {r.get('detalle')}")
+        else:
+            lines += [f"- pedido: {d}" for d in report.decisiones_mecanicas]
 
     lines += ["", "## Decisiones de Samuel aplicadas", ""]
     if report.decisions_applied:
