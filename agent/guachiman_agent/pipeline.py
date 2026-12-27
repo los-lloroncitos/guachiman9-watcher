@@ -93,13 +93,14 @@ def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, resta
     if not lock.tomar(esperar=not polling):
         return
     try:
-        _run_cycle_con_candado(cfg, dry_run, only, restart, decisions, lock)
+        _run_cycle_con_candado(cfg, dry_run, only, restart, decisions, lock, polling=polling)
     finally:
         lock.soltar()
 
 
 def _run_cycle_con_candado(cfg: Config, dry_run: bool, only: int | None, restart: bool,
-                          decisions: list[str] | None, lock: candado.CandadoCorrida) -> None:
+                          decisions: list[str] | None, lock: candado.CandadoCorrida,
+                          polling: bool = False) -> None:
     checkpoints.install_signal_handlers()
     state = checkpoints.load_state(cfg)
     if not dry_run:
@@ -111,6 +112,13 @@ def _run_cycle_con_candado(cfg: Config, dry_run: bool, only: int | None, restart
         github.vigilar_ci(cfg, state, dry_run)
         if not dry_run:
             checkpoints.save_state(cfg, state)
+
+    # Cola de decisiones de Tito: solo en el ciclo automatico (polling) y en modo real.
+    # Va antes de buscar issues nuevos para que el feedback de revision tenga prioridad.
+    if polling and not dry_run and only is None:
+        from . import cola_decisiones
+        if cola_decisiones.procesar_cola(cfg, lock):
+            return
 
     issue = github.buscar_issue(cfg, only, dry_run=dry_run, restart=restart, decisions=decisions)
     if not issue:
@@ -132,6 +140,12 @@ def _run_cycle_con_candado(cfg: Config, dry_run: bool, only: int | None, restart
                      f"no tomo un issue nuevo hasta que se mergeen o cierren")
             return
 
+    # Si esta corrida vino de la cola de decisiones de Tito, lo anotamos en el issue
+    # para que procesar_issue lo copie al reporte de la corrida.
+    origen = getattr(cfg, "origen_corrida", None)
+    if origen:
+        issue["_origen_cola"] = dict(origen)
+
     lock.anotar_issue(int(issue["number"]))
     github.ensure_labels(cfg, dry_run)
     if not dry_run:
@@ -145,3 +159,29 @@ def _run_cycle_con_candado(cfg: Config, dry_run: bool, only: int | None, restart
         if not dry_run:
             state["current"] = None
             checkpoints.save_state(cfg, state)
+
+
+def _procesar_issue_puntual(cfg: Config, n: int, decisions: list[str]) -> bool:
+    """Corre UN issue con decisiones, igual que `--issue N --decision ...`, pero SIN tomar el candado.
+
+    Lo usa la cola de decisiones (cola_decisiones.py) desde dentro de un ciclo de polling que ya
+    tiene el candado global. Devuelve True si el issue se proceso (aunque haya terminado con fallo
+    registrado); False si no habia nada que hacer con ese issue (por ejemplo, ya no esta abierto)."""
+    state = checkpoints.load_state(cfg)
+    issue = github.buscar_issue(cfg, n, dry_run=False, restart=False, decisions=decisions)
+    if not issue:
+        log(cfg, f"cola: no hay nada para hacer con el issue #{n} (ver motivos arriba)")
+        return False
+    lock_issue = int(issue["number"])
+    origen = getattr(cfg, "origen_corrida", None)
+    if origen:
+        issue["_origen_cola"] = dict(origen)
+    github.ensure_labels(cfg, False)
+    state["current"] = {"issue": lock_issue, "started": now_local(cfg).isoformat()}
+    checkpoints.save_state(cfg, state)
+    try:
+        procesar_issue(cfg, issue, state, dry_run=False, restart=False, decisions=decisions)
+    finally:
+        state["current"] = None
+        checkpoints.save_state(cfg, state)
+    return True

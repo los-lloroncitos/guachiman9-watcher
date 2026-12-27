@@ -113,6 +113,13 @@ class Config:
         # si son los UNICOS fallos de go test, no mandan el PR a borrador; se anota en el PR y el CI decide.
         raw_known = env("AGENT_KNOWN_ENV_FAILURES", "TestHeadlessDemoFinishes")
         self.known_env_failures: set[str] = {t.strip() for t in raw_known.split(",") if t.strip()}
+        # Cola de decisiones de Tito en Upstash Redis (REST). Sin URL o token, la cola queda apagada.
+        self.upstash_url = env("UPSTASH_REDIS_REST_URL")
+        self.upstash_token = env("UPSTASH_REDIS_REST_TOKEN")
+        # Tope de rondas automaticas por PR: evita que agente y revisor se pasen feedback sin fin.
+        self.max_rondas_auto = env_int("AGENT_MAX_RONDAS_AUTO", 3)
+        # Lo completa cola_decisiones mientras corre una entrada, para que el reporte diga de donde vino.
+        self.origen_corrida: dict | None = None
 
     @property
     def tz(self) -> ZoneInfo:
@@ -167,7 +174,7 @@ def redact(text: str) -> str:
     """Saca secretos de cualquier texto antes de loguearlo o comentarlo en GitHub."""
     if not text:
         return text
-    for name in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "AIDER_OPENAI_API_KEY"):
+    for name in ("GH_TOKEN", "GITHUB_TOKEN", "OPENAI_API_KEY", "AIDER_OPENAI_API_KEY", "UPSTASH_REDIS_REST_TOKEN"):
         val = os.environ.get(name, "")
         if val and len(val) >= 6:
             text = text.replace(val, "***")

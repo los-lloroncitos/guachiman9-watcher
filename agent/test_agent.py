@@ -1848,3 +1848,140 @@ class TestLimpiezaSimbolosSinUso(Base):
             self.assertIn("NEVER replace", aid.call_args[0][2])
         finally:
             self.runp.start()
+
+
+class RedisFalso:
+    """Cliente Redis minimo en memoria: misma interfaz que ClienteUpstash.comando."""
+
+    def __init__(self):
+        self.datos = {}
+
+    def comando(self, *args):
+        args = [str(a) for a in args]
+        op = args[0].upper()
+        if op == "RPUSH":
+            self.datos.setdefault(args[1], []).append(args[2])
+            return len(self.datos[args[1]])
+        if op == "LRANGE":
+            return list(self.datos.get(args[1], []))
+        if op == "LREM":
+            lista = self.datos.get(args[1], [])
+            if args[3] in lista:
+                lista.remove(args[3])
+                return 1
+            return 0
+        if op == "SADD":
+            self.datos.setdefault(args[1], set()).add(args[2])
+            return 1
+        if op == "SMEMBERS":
+            return sorted(self.datos.get(args[1], set()))
+        if op == "GET":
+            return self.datos.get(args[1])
+        if op == "INCR":
+            self.datos[args[1]] = str(int(self.datos.get(args[1]) or 0) + 1)
+            return int(self.datos[args[1]])
+        raise AssertionError(f"comando no simulado: {op}")
+
+
+def entrada_cola(issue=185, pr=291, sha="179adb8", decisiones=None, creado="2026-12-27T10:00:00-03:00"):
+    return json.dumps({"issue": issue, "pr": pr, "sha_revisado": sha,
+                       "decisiones": decisiones or ["usar assets/audio/music"],
+                       "autor": "tito", "creado": creado}, ensure_ascii=False)
+
+
+class TestColaDecisiones(Base):
+    def setUp(self):
+        super().setUp()
+        from guachiman_agent import cola_decisiones
+        self.cola = cola_decisiones
+        self.redis = RedisFalso()
+        self.cfg.upstash_url = "https://ejemplo.upstash.io"
+        self.cfg.upstash_token = "token-de-prueba"
+        self.cfg.max_rondas_auto = 3
+        self.world.issues = [issue(185, ["agente", "agente:pr-abierto"], title="ci: check de audio")]
+        self.world.open_prs = [{"number": 291, "url": "https://github.com/los-lloroncitos/guachiman9/pull/291",
+                                "headRefName": "agente/185-check-audio", "isDraft": False}]
+        self.world.remote_branch = True
+        self.world.pr_state = "OPEN"
+        self.world.head = "179adb8fffffffffffffffffffffffffffffffff"
+        original = self.world.gh
+
+        def gh(cmd, _orig=original):
+            a = cmd[1:]
+            if a[:2] == ["pr", "view"] and "headRefOid" in " ".join(a):
+                self.world.calls.append(list(cmd))
+                return cp(cmd, 0, json.dumps({"state": self.world.pr_state, "headRefOid": self.world.head, "number": 291}))
+            return _orig(cmd)
+        self.world.gh = gh
+
+    def encolar(self, **kw):
+        self.redis.comando("RPUSH", "g9:decisiones:185", entrada_cola(**kw))
+        self.redis.comando("SADD", "g9:decisiones:indice", "185")
+
+    def pendientes(self):
+        return self.redis.comando("LRANGE", "g9:decisiones:185", "0", "-1")
+
+    def correr_polling(self):
+        with mock.patch.object(self.cola, "cliente_desde_config", return_value=self.redis):
+            agent.run_cycle(self.cfg, polling=True)
+
+    def test_entrada_valida_corre_como_decision_y_sale_de_la_cola(self):
+        self.encolar()
+        self.correr_polling()
+        self.assertEqual(self.pendientes(), [])
+        self.assertEqual(self.redis.comando("GET", "g9:rondas:291"), "1")
+        # Continuo el PR existente en vez de abrir uno nuevo, igual que --issue 185 --decision.
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        edits = self.world.gh_calls("pr", "edit")
+        self.assertTrue(edits, "tenia que actualizar el PR existente")
+        runs = [f for f in os.listdir(self.cfg.runs_dir) if f.startswith("issue-185-")]
+        self.assertEqual(len(runs), 1)
+        with open(os.path.join(self.cfg.runs_dir, runs[0]), encoding="utf-8") as f:
+            md = f.read()
+        self.assertIn("cola de decisiones de tito", md)
+        self.assertIn("ronda automática 1 de 3", md)
+
+    def test_sha_viejo_se_descarta_sin_correr(self):
+        self.encolar(sha="0000000")
+        self.correr_polling()
+        self.assertEqual(self.pendientes(), [])
+        self.assertIsNone(self.redis.comando("GET", "g9:rondas:291"))
+        self.assertEqual(self.world.aider_calls, 0)
+        descartes = self.redis.comando("LRANGE", "g9:descartes", "0", "-1")
+        self.assertEqual(len(descartes), 1)
+        self.assertIn("SHA viejo", descartes[0])
+
+    def test_tope_de_3_rondas_marca_agente_fallo(self):
+        self.encolar()
+        self.redis.datos["g9:rondas:291"] = "3"
+        self.correr_polling()
+        self.assertEqual(self.world.aider_calls, 0)
+        self.assertEqual(self.redis.comando("GET", "g9:rondas:291"), "3")
+        labels = [c for c in self.world.gh_calls("issue", "edit") if "agente:fallo" in c]
+        self.assertTrue(labels, "tenia que poner agente:fallo")
+        self.assertEqual(self.pendientes(), [])
+        descartes = self.redis.comando("LRANGE", "g9:descartes", "0", "-1")
+        self.assertIn("tope", descartes[0])
+
+    def test_sin_credenciales_no_rompe_y_sigue_el_ciclo(self):
+        self.cfg.upstash_url = ""
+        self.cfg.upstash_token = ""
+        self.world.issues = [issue(10, ["agente"])]
+        self.world.open_prs = []
+        logs = []
+        orig = agent.config.log
+
+        def cap(cfg, msg):
+            logs.append(msg)
+        with mock.patch.object(self.cola, "log", side_effect=cap):
+            agent.run_cycle(self.cfg, polling=True)
+        self.assertTrue(any("cola de decisiones desactivada" in m for m in logs))
+        # El ciclo normal siguio: tomo el issue nuevo.
+        self.assertTrue(self.world.gh_calls("pr", "create"))
+
+    def test_corrida_manual_no_toca_la_cola(self):
+        self.encolar()
+        with mock.patch.object(self.cola, "cliente_desde_config", return_value=self.redis):
+            agent.run_cycle(self.cfg, only=185, decisions=["manual"])
+        self.assertEqual(len(self.pendientes()), 1)
+

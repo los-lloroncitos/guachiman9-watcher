@@ -771,6 +771,58 @@ en la próxima vuelta (hasta 15 minutos, en horario activo). Los demás labels l
 gh issue edit N -R los-lloroncitos/guachiman9 --add-label agente
 ```
 
+### Cola de decisiones de Tito (feedback automático)
+
+Antes, cuando Tito revisaba un PR del agente y pedía cambios, alguien tenía que copiar sus
+decisiones a mano en `docker compose run --rm agent --issue N --decision "..."`. Ahora ese
+feedback viaja solo por una **cola en Upstash Redis** (API REST por HTTPS, sin abrir puertos en la Mac).
+
+```mermaid
+sequenceDiagram
+    participant T as Tito (revisor)
+    participant N as Notis (bot)
+    participant Q as Cola Upstash Redis
+    participant A as Agente (Mac mini, cada 15 min)
+    participant P as PR en GitHub
+    participant V as Vigilante
+    T->>N: revisa el PR y manda decisiones + SHA revisado
+    N->>Q: tools/encolar_decisiones.py (g9:decisiones:<issue>)
+    A->>Q: lee la cola antes de buscar issues nuevos
+    alt head del PR distinto del SHA revisado o entrada vieja
+        A->>Q: descarta y anota en g9:descartes
+    else ya hubo 3 rondas automáticas en el PR
+        A->>P: label agente:fallo en el issue, no corre
+        A->>Q: descarta y anota en g9:descartes
+    else entrada válida
+        A->>Q: INCR g9:rondas:<pr>
+        A->>P: corre igual que --issue N --decision ... y pushea
+        A->>Q: saca la entrada solo si la corrida terminó
+        V->>N: evento agent_pr_review (SHA nuevo)
+        N->>T: pide revisión
+    end
+```
+
+Reglas de la cola (ver `agent/guachiman_agent/cola_decisiones.py`):
+
+- Cada entrada es un JSON `{issue, pr, sha_revisado, decisiones[], autor, creado}` en la lista `g9:decisiones:<issue>`.
+- **SHA revisado:** si el head actual del PR ya no es el commit que revisó Tito (o el PR se cerró), la entrada
+  está vieja: se descarta con un log, porque Tito va a revisar el commit nuevo.
+- **Tope de rondas (`AGENT_MAX_RONDAS_AUTO=3`):** el contador `g9:rondas:<pr>` sube antes de cada ronda automática.
+  Si ya llegó al tope, el agente no corre otra ronda, pone `agente:fallo` en el issue y deja la entrada en el
+  registro de descartes (`g9:descartes` y `data/agent/cola_descartes.jsonl`). Así una persona decide cómo seguir.
+- **Candado:** la cola se atiende dentro del ciclo de polling, que ya tiene el candado global, así que nunca
+  corre a la vez que otra corrida. Las corridas manuales (`--issue`) no tocan la cola.
+- **Sin credenciales:** si faltan `UPSTASH_REDIS_REST_URL` o `UPSTASH_REDIS_REST_TOKEN`, la cola queda apagada
+  con un log y el ciclo sigue como siempre.
+- El reporte de cada corrida (`data/agent/runs/`) dice si vino de la cola y qué ronda automática fue.
+
+Para encolar desde el box (las credenciales viven en `secrets/upstash.env`, que nunca se sube):
+
+```bash
+python3 tools/encolar_decisiones.py --issue 185 --pr 291 --sha 179adb8 --decision "..." --decision "..."
+python3 tools/encolar_decisiones.py --ver --issue 185 --pr 291 --sha 179adb8   # ver pendientes y rondas
+```
+
 ### Pruebas
 
 ```bash

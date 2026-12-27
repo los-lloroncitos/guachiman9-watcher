@@ -54,6 +54,8 @@ class RunReport:
         self.raw_logs: list[str] = []
         self.trace_url: str = ''   # link a la traza en Phoenix (solo si las trazas estan activas)
         self.replaced_prs: list[int] = []   # PRs anteriores del mismo issue que este PR reemplaza
+        # Si la corrida la disparo la cola de decisiones de Tito: {pr, sha_revisado, ronda, tope, autor}
+        self.origen_cola: dict | None = dict(issue["_origen_cola"]) if issue.get("_origen_cola") else None
 
     def registrar_etapa_inicio(self, etapa: str) -> None:
         """Marca el comienzo de una etapa. Hoy solo abre el span de la etapa en Phoenix (si hay trazas).
@@ -127,6 +129,15 @@ def renderizar_reporte_md(cfg: Config, report: RunReport) -> str:
     ]
     if report.trace_url:
         lines.append(f"- **Traza en Phoenix:** {report.trace_url}")
+    if report.origen_cola:
+        o = report.origen_cola
+        lines.append(
+            f"- **Origen:** cola de decisiones de {o.get('autor') or 'tito'} "
+            f"(PR #{o.get('pr')}, revisado en `{(o.get('sha_revisado') or '')[:7]}`, "
+            f"ronda automática {o.get('ronda')} de {o.get('tope')})"
+        )
+    else:
+        lines.append("- **Origen:** corrida manual o ciclo de polling (no vino de la cola de decisiones)")
     lines += [
         "",
         "## Línea de tiempo de etapas",
