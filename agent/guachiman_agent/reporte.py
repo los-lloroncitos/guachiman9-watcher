@@ -136,7 +136,9 @@ def renderizar_reporte_md(cfg: Config, report: RunReport) -> str:
         lines.append(
             f"- **Origen:** cola de decisiones de {o.get('autor') or 'tito'} "
             f"(PR #{o.get('pr')}, revisado en `{(o.get('sha_revisado') or '')[:7]}`, "
-            f"ronda automática {o.get('ronda')} de {o.get('tope')})"
+            f"ronda automática {o.get('ronda')}; tope blando {o.get('tope')}"
+            + (f", tope duro {o.get('duro')}" if o.get("duro") else "") + ")"
+            + (f" — {o.get('motivo_auto')}" if o.get("motivo_auto") else "")
         )
     else:
         lines.append("- **Origen:** corrida manual o ciclo de polling (no vino de la cola de decisiones)")

@@ -831,11 +831,14 @@ sequenceDiagram
     A->>Q: lee la cola antes de buscar issues nuevos
     alt head del PR distinto del SHA revisado o entrada vieja
         A->>Q: descarta y anota en g9:descartes
-    else ya hubo 3 rondas automáticas en el PR
+    else la próxima ronda supera el tope duro (6)
         A->>P: label agente:fallo en el issue, no corre
         A->>Q: descarta y anota en g9:descartes
-    else entrada válida
-        A->>Q: INCR g9:rondas:<pr>
+    else supera el tope blando (3) sin progreso ni OK de Samuel
+        A->>A: pausa: deja la entrada en la cola y avisa una sola vez
+        A->>A: sigue con otros issues
+    else entrada válida (hasta el blando, o con progreso, o con OK de Samuel)
+        A->>Q: INCR g9:rondas:<pr> y anota las decisiones en g9:rondas_hist:<pr>
         A->>P: corre igual que --issue N --decision ... y pushea
         A->>Q: saca la entrada solo si la corrida terminó
         V->>N: evento agent_pr_review (SHA nuevo)
@@ -848,9 +851,33 @@ Reglas de la cola (ver `agent/guachiman_agent/cola_decisiones.py`):
 - Cada entrada es un JSON `{issue, pr, sha_revisado, decisiones[], autor, creado}` en la lista `g9:decisiones:<issue>`.
 - **SHA revisado:** si el head actual del PR ya no es el commit que revisó Tito (o el PR se cerró), la entrada
   está vieja: se descarta con un log, porque Tito va a revisar el commit nuevo.
-- **Tope de rondas (`AGENT_MAX_RONDAS_AUTO=3`):** el contador `g9:rondas:<pr>` sube antes de cada ronda automática.
-  Si ya llegó al tope, el agente no corre otra ronda, pone `agente:fallo` en el issue y deja la entrada en el
-  registro de descartes (`g9:descartes` y `data/agent/cola_descartes.jsonl`). Así una persona decide cómo seguir.
+- **Tope de rondas en dos niveles (r12):** hay un tope blando (`AGENT_RONDAS_BLANDO=3`) y uno duro
+  (`AGENT_RONDAS_DURO=6`). El contador `g9:rondas:<pr>` sube antes de cada ronda automática, y cada ronda anota
+  cuántas decisiones tuvo en `g9:rondas_hist:<pr>`. Siendo N la ronda que le tocaría a la entrada:
+
+  | Ronda N | Qué hace el agente |
+  |---|---|
+  | N ≤ 3 (blando) | Corre sola, como antes. |
+  | 3 < N ≤ 6 | Corre sola **solo si hay progreso** (la entrada trae menos decisiones que la ronda anterior) **o si Samuel dio el OK** (`aprobado_samuel: true`, que se pone al encolar con `--aprobado-samuel`). |
+  | 3 < N ≤ 6, sin progreso ni OK | **Pausa:** no falla ni descarta. Deja la entrada en la cola, escribe una vez `pausado: ronda N supera el tope blando sin progreso; espera OK de Samuel`, deja un reporte `pausa-cola-*.md` en `data/agent/runs/` y sigue con otros issues. |
+  | N > 6 (duro) | No corre otra ronda, pone `agente:fallo` en el issue y deja la entrada en el registro de descartes (`g9:descartes` y `data/agent/cola_descartes.jsonl`). Así una persona decide cómo seguir. |
+
+  ```mermaid
+  flowchart TD
+      E[Entrada de la cola] --> N{Ronda N = rondas hechas + 1}
+      N -->|N mayor que 6| F[agente:fallo y descarte]
+      N -->|N hasta 3| R[Corre la ronda]
+      N -->|N entre 4 y 6| P{Menos decisiones que la ronda anterior o OK de Samuel?}
+      P -->|sí| R
+      P -->|no| S[Pausada: espera OK de Samuel y sigue con otros issues]
+      S -.->|se reencola con --aprobado-samuel| R
+  ```
+
+  Compatibilidad: si solo está definida la variable vieja `AGENT_MAX_RONDAS_AUTO`, se usa como tope blando.
+  Si el tope duro quedara por debajo del blando, se sube hasta igualarlo. Si no hay historial de la ronda
+  anterior (rondas corridas antes de r12), no se puede afirmar que hubo progreso, así que se pausa salvo OK.
+  Para destrabar una entrada pausada se vuelven a encolar las mismas decisiones con `--aprobado-samuel`:
+  la entrada nueva reemplaza a la vieja.
 - **Candado:** la cola se atiende dentro del ciclo de polling, que ya tiene el candado global, así que nunca
   corre a la vez que otra corrida. Las corridas manuales (`--issue`) no tocan la cola.
 - **Sin credenciales:** si faltan `UPSTASH_REDIS_REST_URL` o `UPSTASH_REDIS_REST_TOKEN`, la cola queda apagada
@@ -861,8 +888,12 @@ Para encolar desde el box (las credenciales viven en `secrets/upstash.env`, que 
 
 ```bash
 python3 tools/encolar_decisiones.py --issue 185 --pr 291 --sha 179adb8 --decision "..." --decision "..."
-python3 tools/encolar_decisiones.py --ver --issue 185 --pr 291 --sha 179adb8   # ver pendientes y rondas
+python3 tools/encolar_decisiones.py --ver --issue 185 --pr 291 --sha 179adb8   # ver pendientes, rondas e historial
+python3 tools/encolar_decisiones.py --issue 203 --pr 292 --sha 80a9fc5 --decision "..." --aprobado-samuel   # OK de Samuel
 ```
+
+Al encolar, la herramienta dice qué ronda será esa entrada y si va a correr sola, a pausarse
+(necesita `--aprobado-samuel`) o a chocar con el tope duro.
 
 ### Pruebas
 

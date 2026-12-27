@@ -116,8 +116,21 @@ class Config:
         # Cola de decisiones de Tito en Upstash Redis (REST). Sin URL o token, la cola queda apagada.
         self.upstash_url = env("UPSTASH_REDIS_REST_URL")
         self.upstash_token = env("UPSTASH_REDIS_REST_TOKEN")
-        # Tope de rondas automaticas por PR: evita que agente y revisor se pasen feedback sin fin.
-        self.max_rondas_auto = env_int("AGENT_MAX_RONDAS_AUTO", 3)
+        # Topes de rondas automaticas por PR: evitan que agente y revisor se pasen feedback sin fin.
+        # Tope blando: hasta aca las rondas corren solas. Compatibilidad: si solo existe la variable
+        # vieja AGENT_MAX_RONDAS_AUTO (instalaciones r10/r11), ese valor es el tope blando.
+        if env("AGENT_RONDAS_BLANDO"):
+            self.rondas_blando = env_int("AGENT_RONDAS_BLANDO", 3)
+        else:
+            self.rondas_blando = env_int("AGENT_MAX_RONDAS_AUTO", 3)
+        # Tope duro: pasado este numero, el agente se rinde y pone agente:fallo.
+        self.rondas_duro = env_int("AGENT_RONDAS_DURO", 6)
+        # Si alguien configura el duro por debajo del blando, el duro no puede ser menor:
+        # si no, las rondas que el blando deja correr solas caerian directo en agente:fallo.
+        if self.rondas_duro < self.rondas_blando:
+            self.rondas_duro = self.rondas_blando
+        # Nombre viejo, por si algun codigo o prueba todavia lo lee: es el tope blando.
+        self.max_rondas_auto = self.rondas_blando
         # Lo completa cola_decisiones mientras corre una entrada, para que el reporte diga de donde vino.
         self.origen_corrida: dict | None = None
 

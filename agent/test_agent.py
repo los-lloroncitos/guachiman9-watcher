@@ -1883,10 +1883,14 @@ class RedisFalso:
         raise AssertionError(f"comando no simulado: {op}")
 
 
-def entrada_cola(issue=185, pr=291, sha="179adb8", decisiones=None, creado="2026-12-27T10:00:00-03:00"):
-    return json.dumps({"issue": issue, "pr": pr, "sha_revisado": sha,
-                       "decisiones": decisiones or ["usar assets/audio/music"],
-                       "autor": "tito", "creado": creado}, ensure_ascii=False)
+def entrada_cola(issue=185, pr=291, sha="179adb8", decisiones=None, creado="2026-12-27T10:00:00-03:00",
+                 aprobado=False):
+    d = {"issue": issue, "pr": pr, "sha_revisado": sha,
+         "decisiones": decisiones or ["usar assets/audio/music"],
+         "autor": "tito", "creado": creado}
+    if aprobado:
+        d["aprobado_samuel"] = True
+    return json.dumps(d, ensure_ascii=False)
 
 
 class TestColaDecisiones(Base):
@@ -1939,7 +1943,7 @@ class TestColaDecisiones(Base):
         with open(os.path.join(self.cfg.runs_dir, runs[0]), encoding="utf-8") as f:
             md = f.read()
         self.assertIn("cola de decisiones de tito", md)
-        self.assertIn("ronda automática 1 de 3", md)
+        self.assertIn("ronda automática 1; tope blando 3, tope duro 6", md)
 
     def test_sha_viejo_se_descarta_sin_correr(self):
         self.encolar(sha="0000000")
@@ -1951,17 +1955,110 @@ class TestColaDecisiones(Base):
         self.assertEqual(len(descartes), 1)
         self.assertIn("SHA viejo", descartes[0])
 
-    def test_tope_de_3_rondas_marca_agente_fallo(self):
+    def historial(self, *cantidades):
+        for i, c in enumerate(cantidades, 1):
+            self.redis.comando("RPUSH", "g9:rondas_hist:291", json.dumps(
+                {"ronda": i, "decisiones": c, "sha_revisado": f"aaa{i}000", "creado": f"2026-12-27T0{i}:00:00-03:00"}))
+
+    def fallo_puesto(self):
+        return bool([c for c in self.world.gh_calls("issue", "edit") if "agente:fallo" in c])
+
+    def logs_cola(self, fn):
+        logs = []
+        with mock.patch.object(self.cola, "log", side_effect=lambda cfg, msg: logs.append(msg)):
+            fn()
+        return logs
+
+    def test_tope_blando_sin_progreso_pausa_sin_fallar(self):
+        # 3 rondas hechas: la proxima seria la 4, pasada el blando. Sin historial no hay progreso: se pausa.
         self.encolar()
         self.redis.datos["g9:rondas:291"] = "3"
         self.correr_polling()
         self.assertEqual(self.world.aider_calls, 0)
         self.assertEqual(self.redis.comando("GET", "g9:rondas:291"), "3")
-        labels = [c for c in self.world.gh_calls("issue", "edit") if "agente:fallo" in c]
-        self.assertTrue(labels, "tenia que poner agente:fallo")
+        self.assertFalse(self.fallo_puesto(), "la pausa no pone agente:fallo")
+        self.assertEqual(len(self.pendientes()), 1, "la entrada queda esperando")
+        self.assertEqual(self.redis.comando("LRANGE", "g9:descartes", "0", "-1"), [])
+        pausas = [f for f in os.listdir(self.cfg.runs_dir) if f.startswith("pausa-cola-")]
+        self.assertEqual(len(pausas), 1)
+        with open(os.path.join(self.cfg.runs_dir, pausas[0]), encoding="utf-8") as f:
+            self.assertIn("espera OK de Samuel", f.read())
+
+    def test_pausa_avisa_una_sola_vez_y_sigue_con_otros_issues(self):
+        self.encolar()
+        self.redis.datos["g9:rondas:291"] = "3"
+        self.world.issues.append(issue(10, ["agente"]))
+        logs = self.logs_cola(self.correr_polling)
+        self.assertEqual(sum("pausado: ronda 4 supera el tope blando sin progreso; espera OK de Samuel" in m
+                             for m in logs), 1)
+        # El ciclo siguio y tomo el issue nuevo.
+        self.assertTrue(self.world.gh_calls("pr", "create"))
+        logs2 = self.logs_cola(self.correr_polling)
+        self.assertFalse(any("pausado:" in m for m in logs2), "no repite el aviso en cada ciclo")
+        self.assertEqual(len(self.pendientes()), 1)
+
+    def test_pasado_el_blando_con_progreso_corre_sola(self):
+        self.encolar(decisiones=["a", "b"])
+        self.redis.datos["g9:rondas:291"] = "3"
+        self.historial(5, 4, 3)
+        self.correr_polling()
+        self.assertEqual(self.pendientes(), [])
+        self.assertEqual(self.redis.comando("GET", "g9:rondas:291"), "4")
+        hist = self.redis.comando("LRANGE", "g9:rondas_hist:291", "0", "-1")
+        self.assertEqual(json.loads(hist[-1])["decisiones"], 2)
+        self.assertEqual(json.loads(hist[-1])["ronda"], 4)
+
+    def test_pasado_el_blando_con_mismas_decisiones_se_pausa(self):
+        self.encolar(decisiones=["a", "b", "c"])
+        self.redis.datos["g9:rondas:291"] = "4"
+        self.historial(5, 4, 3, 3)
+        self.correr_polling()
+        self.assertEqual(len(self.pendientes()), 1)
+        self.assertEqual(self.world.aider_calls, 0)
+        self.assertFalse(self.fallo_puesto())
+
+    def test_pasado_el_blando_con_ok_de_samuel_corre(self):
+        self.encolar(decisiones=["a", "b", "c"], aprobado=True)
+        self.redis.datos["g9:rondas:291"] = "3"
+        self.historial(5, 4, 3)
+        self.correr_polling()
+        self.assertEqual(self.pendientes(), [])
+        self.assertEqual(self.redis.comando("GET", "g9:rondas:291"), "4")
+
+    def test_tope_duro_marca_agente_fallo_aunque_haya_ok(self):
+        self.encolar(decisiones=["a"], aprobado=True)
+        self.redis.datos["g9:rondas:291"] = "6"
+        self.historial(6, 5, 4, 3, 3, 2)
+        self.correr_polling()
+        self.assertEqual(self.world.aider_calls, 0)
+        self.assertEqual(self.redis.comando("GET", "g9:rondas:291"), "6")
+        self.assertTrue(self.fallo_puesto(), "tenia que poner agente:fallo")
         self.assertEqual(self.pendientes(), [])
         descartes = self.redis.comando("LRANGE", "g9:descartes", "0", "-1")
-        self.assertIn("tope", descartes[0])
+        self.assertIn("tope duro", descartes[0])
+
+    def test_ronda_6_es_la_ultima_permitida(self):
+        self.encolar(decisiones=["a"], aprobado=True)
+        self.redis.datos["g9:rondas:291"] = "5"
+        self.correr_polling()
+        self.assertEqual(self.redis.comando("GET", "g9:rondas:291"), "6")
+        self.assertEqual(self.pendientes(), [])
+
+    def test_regla_decidir_ronda(self):
+        d = self.cola.decidir_ronda
+        self.assertEqual(d(3, 3, 6, 9, 1, False), "auto")
+        self.assertEqual(d(4, 3, 6, 2, 3, False), "auto_progreso")
+        self.assertEqual(d(4, 3, 6, 3, 3, False), "pausa")
+        self.assertEqual(d(5, 3, 6, 4, None, False), "pausa")
+        self.assertEqual(d(6, 3, 6, 4, 4, True), "auto_aprobado")
+        self.assertEqual(d(7, 3, 6, 1, 5, True), "tope_duro")
+
+    def test_historial_ignora_la_misma_entrada_retomada(self):
+        hist = [{"ronda": 3, "decisiones": 4, "sha_revisado": "bbb0000", "creado": "x"},
+                {"ronda": 4, "decisiones": 2, "sha_revisado": "179adb8", "creado": "y"}]
+        self.assertEqual(self.cola.decisiones_ronda_anterior(hist, {"sha_revisado": "179adb8ff", "creado": "y"}), 4)
+        self.assertEqual(self.cola.decisiones_ronda_anterior(hist, {"sha_revisado": "ccc0000", "creado": "z"}), 2)
+        self.assertIsNone(self.cola.decisiones_ronda_anterior([], {}))
 
     def test_sin_credenciales_no_rompe_y_sigue_el_ciclo(self):
         self.cfg.upstash_url = ""
@@ -2078,3 +2175,96 @@ class TestPasosMecanicos(unittest.TestCase):
         # Integracion: continuar un PR existente solo con decisiones mecanicas.
         pass
 
+
+
+class TestTopesRondasConfig(unittest.TestCase):
+    """Lectura de los topes blando/duro desde el entorno, con compatibilidad hacia atras."""
+
+    def cfg_con(self, **env):
+        base = {k: v for k, v in os.environ.items()
+                if k not in ("AGENT_RONDAS_BLANDO", "AGENT_RONDAS_DURO", "AGENT_MAX_RONDAS_AUTO")}
+        base.update(env)
+        with mock.patch.dict(os.environ, base, clear=True):
+            return agent.Config()
+
+    def test_por_defecto_blando_3_duro_6(self):
+        c = self.cfg_con()
+        self.assertEqual((c.rondas_blando, c.rondas_duro), (3, 6))
+
+    def test_variable_vieja_es_el_tope_blando(self):
+        c = self.cfg_con(AGENT_MAX_RONDAS_AUTO="4")
+        self.assertEqual((c.rondas_blando, c.rondas_duro), (4, 6))
+
+    def test_blando_nuevo_gana_a_la_variable_vieja(self):
+        c = self.cfg_con(AGENT_MAX_RONDAS_AUTO="4", AGENT_RONDAS_BLANDO="2", AGENT_RONDAS_DURO="5")
+        self.assertEqual((c.rondas_blando, c.rondas_duro), (2, 5))
+
+    def test_duro_nunca_queda_debajo_del_blando(self):
+        c = self.cfg_con(AGENT_RONDAS_BLANDO="8", AGENT_RONDAS_DURO="6")
+        self.assertEqual((c.rondas_blando, c.rondas_duro), (8, 8))
+
+
+class TestEncolarDecisiones(unittest.TestCase):
+    """tools/encolar_decisiones.py con Upstash simulado: pronostico de la ronda y --aprobado-samuel."""
+
+    def setUp(self):
+        import importlib.util
+        ruta = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "encolar_decisiones.py")
+        spec = importlib.util.spec_from_file_location("encolar_decisiones", ruta)
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+        self.datos = {}
+        self.tool.leer_secretos = lambda path: {"UPSTASH_REDIS_REST_URL": "https://x", "UPSTASH_REDIS_REST_TOKEN": "t"}
+
+        def comando(url, token, *args):
+            a = [str(x) for x in args]
+            op = a[0]
+            if op == "RPUSH":
+                self.datos.setdefault(a[1], []).append(a[2]); return 1
+            if op == "LRANGE":
+                return list(self.datos.get(a[1], []))
+            if op == "SADD":
+                return 1
+            if op == "LLEN":
+                return len(self.datos.get(a[1], []))
+            if op == "GET":
+                return self.datos.get(a[1])
+            raise AssertionError(op)
+        self.tool.comando = comando
+
+    def correr(self, *argv):
+        import contextlib
+        import io
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            rc = self.tool.main(["--issue", "203", "--pr", "292", "--sha", "80a9fc5", *argv])
+        self.assertEqual(rc, 0)
+        return salida.getvalue()
+
+    def test_pronostico_dentro_del_blando(self):
+        out = self.correr("--decision", "a")
+        self.assertIn("ronda automatica 1", out)
+        self.assertIn("corre sola", out)
+
+    def test_pronostico_pausa_y_aprobado(self):
+        self.datos["g9:rondas:292"] = "3"
+        out = self.correr("--decision", "a", "--decision", "b")
+        self.assertIn("ronda automatica 4", out)
+        self.assertIn("se PAUSA", out)
+        out = self.correr("--decision", "a", "--decision", "b", "--aprobado-samuel")
+        self.assertIn("OK de Samuel", out)
+        ultima = json.loads(self.datos["g9:decisiones:203"][-1])
+        self.assertTrue(ultima["aprobado_samuel"])
+
+    def test_pronostico_progreso_y_tope_duro(self):
+        self.datos["g9:rondas:292"] = "3"
+        self.datos["g9:rondas_hist:292"] = [json.dumps({"ronda": 3, "decisiones": 5, "sha_revisado": "111aaaa", "creado": "c"})]
+        self.assertIn("por progreso", self.correr("--decision", "a"))
+        self.datos["g9:rondas:292"] = "6"
+        self.assertIn("tope duro", self.correr("--decision", "a"))
+
+    def test_ver_muestra_historial(self):
+        self.datos["g9:rondas_hist:292"] = [json.dumps({"ronda": 1, "decisiones": 5, "sha_revisado": "bd43c6d", "creado": "c"})]
+        out = self.correr("--ver")
+        self.assertIn("historial de rondas del PR #292", out)
+        self.assertIn("ronda 1: 5 decision(es)", out)

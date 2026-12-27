@@ -10,14 +10,24 @@ Por que Upstash por HTTPS: la Mac mini no abre puertos ni necesita un servidor p
 alcanza con salir a internet con urllib (solo biblioteca estandar).
 
 Claves en Redis:
-  g9:decisiones:<issue>   lista de entradas JSON {issue, pr, sha_revisado, decisiones[], autor, creado}
+  g9:decisiones:<issue>   lista de entradas JSON {issue, pr, sha_revisado, decisiones[], autor, creado,
+                          aprobado_samuel?}
   g9:decisiones:indice    conjunto con los issues que tienen (o tuvieron) entradas pendientes
   g9:rondas:<pr>          contador de rondas automaticas ya corridas para ese PR
+  g9:rondas_hist:<pr>     lista con cuantas decisiones tuvo cada ronda automatica de ese PR
+                          (JSON {ronda, decisiones, sha_revisado, creado}); sirve para medir progreso
   g9:descartes            lista con las entradas descartadas y el motivo (registro de descartes)
+
+Topes de rondas (r12), por numero de ronda N que le tocaria a la entrada:
+  N <= blando (3)              corre sola
+  blando < N <= duro (6)       corre sola solo si hay progreso (menos decisiones que la ronda anterior)
+                               o si Samuel la aprobo (aprobado_samuel=true); si no, queda PAUSADA
+  N > duro (6)                 agente:fallo y la entrada se descarta
 """
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import urllib.error
@@ -30,7 +40,15 @@ from .config import AgentError, Config, LABEL_FAIL, log, now_local, redact
 PREFIJO_COLA = "g9:decisiones:"
 CLAVE_INDICE = "g9:decisiones:indice"
 PREFIJO_RONDAS = "g9:rondas:"
+PREFIJO_HISTORIAL = "g9:rondas_hist:"
 CLAVE_DESCARTES = "g9:descartes"
+
+# Resultados posibles de decidir_ronda (ver esa funcion).
+AUTO = "auto"                    # dentro del tope blando
+AUTO_PROGRESO = "auto_progreso"  # pasado el blando, pero Tito pidio menos cosas que la vez anterior
+AUTO_APROBADO = "auto_aprobado"  # pasado el blando, sin progreso, pero Samuel dio el OK
+PAUSA = "pausa"                  # pasado el blando, sin progreso ni OK: espera a Samuel
+TOPE_DURO = "tope_duro"          # pasado el duro: agente:fallo
 
 
 class ErrorCola(Exception):
@@ -166,10 +184,148 @@ def marcar_reemplazadas(entradas: list[dict]) -> None:
             e["_vieja"] = True
 
 
+# ---------------------------------------------------------------- Topes de rondas (blando y duro)
+
+def topes_de_rondas(cfg: Config) -> tuple[int, int]:
+    """Devuelve (tope blando, tope duro). Si la config es vieja y solo tiene max_rondas_auto, ese es el blando."""
+    blando = int(getattr(cfg, "rondas_blando", getattr(cfg, "max_rondas_auto", 3)))
+    duro = int(getattr(cfg, "rondas_duro", 6))
+    return blando, max(duro, blando)
+
+
+def leer_historial(cliente, pr: int) -> list[dict]:
+    """Historial de rondas automaticas del PR: una entrada por ronda, con cuantas decisiones tuvo."""
+    historial: list[dict] = []
+    for crudo in cliente.comando("LRANGE", f"{PREFIJO_HISTORIAL}{pr}", "0", "-1") or []:
+        try:
+            dato = json.loads(crudo)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(dato, dict):
+            historial.append(dato)
+    return historial
+
+
+def anotar_historial(cliente, pr: int, ronda: int, entrada: dict, cantidad: int) -> None:
+    """Guarda cuantas decisiones tuvo esta ronda, para comparar con la proxima y ver si hubo progreso."""
+    dato = {"ronda": ronda, "decisiones": cantidad,
+            "sha_revisado": str(entrada.get("sha_revisado") or ""), "creado": str(entrada.get("creado") or "")}
+    cliente.comando("RPUSH", f"{PREFIJO_HISTORIAL}{pr}", json.dumps(dato, ensure_ascii=False))
+
+
+def decisiones_ronda_anterior(historial: list[dict], entrada: dict) -> int | None:
+    """Cuantas decisiones tuvo la ronda anterior del PR. None si no hay historial (por ejemplo,
+    rondas corridas antes de r12): sin dato no podemos afirmar que hubo progreso.
+
+    Si la ultima ronda anotada es esta misma entrada (se corto a mitad y se retoma), la salteamos:
+    comparar una entrada consigo misma nunca mostraria progreso."""
+    creado = str(entrada.get("creado") or "")
+    sha = str(entrada.get("sha_revisado") or "")
+    previas = [h for h in historial
+               if not (creado and str(h.get("creado") or "") == creado
+                       and mismo_sha(str(h.get("sha_revisado") or ""), sha))]
+    if not previas:
+        return None
+    try:
+        return int(previas[-1].get("decisiones"))
+    except (TypeError, ValueError):
+        return None
+
+
+def aprobado_por_samuel(entrada: dict) -> bool:
+    """True si la entrada trae el OK explicito de Samuel (flag --aprobado-samuel al encolar)."""
+    valor = entrada.get("aprobado_samuel")
+    if isinstance(valor, str):
+        return valor.strip().lower() in ("true", "1", "si", "sí")
+    return bool(valor)
+
+
+def decidir_ronda(ronda: int, blando: int, duro: int, cantidad: int,
+                  anterior: int | None, aprobado: bool) -> str:
+    """Regla de los dos topes, sin efectos secundarios (facil de probar y de explicar en clase).
+
+    ronda     numero de ronda que le tocaria a esta entrada (rondas ya corridas + 1)
+    cantidad  cuantas decisiones trae esta entrada
+    anterior  cuantas decisiones tuvo la ronda anterior (None si no se sabe)
+    aprobado  si Samuel dio el OK explicito para pasar el tope blando
+    """
+    if ronda > duro:
+        return TOPE_DURO
+    if ronda <= blando:
+        return AUTO
+    # Entre el blando y el duro solo seguimos solos si hay una razon: progreso o OK de Samuel.
+    if aprobado:
+        return AUTO_APROBADO
+    if anterior is not None and cantidad < anterior:
+        return AUTO_PROGRESO
+    return PAUSA
+
+
+def huella_entrada(entrada: dict) -> str:
+    """Identificador estable de una entrada (hash de su texto crudo), para avisar la pausa una sola vez."""
+    return hashlib.sha256(str(entrada.get("_crudo") or "").encode("utf-8")).hexdigest()[:16]
+
+
+def _archivo_pausas_avisadas(cfg: Config) -> str:
+    return os.path.join(cfg.agent_dir, "cola_pausas_avisadas.json")
+
+
+def pausa_ya_avisada(cfg: Config, huella: str) -> bool:
+    try:
+        with open(_archivo_pausas_avisadas(cfg), encoding="utf-8") as f:
+            return huella in (json.load(f) or [])
+    except (OSError, ValueError):
+        return False
+
+
+def anotar_pausa(cfg: Config, entrada: dict, huella: str, ronda: int, blando: int, duro: int,
+                 cantidad: int, anterior: int | None) -> None:
+    """Deja la pausa registrada: en un reporte Markdown en data/agent/runs/ y en la lista de avisadas.
+
+    Por que un reporte: la pausa no corre nada, asi que no hay reporte de corrida; este archivo
+    cumple ese papel y Samuel (o Notis) puede ver que entrada espera su OK."""
+    n, pr = entrada.get("issue"), entrada.get("pr")
+    cuando = now_local(cfg)
+    anterior_txt = "sin dato (rondas anteriores a r12)" if anterior is None else str(anterior)
+    decisiones = [str(d) for d in (entrada.get("decisiones") or [])]
+    lineas = [
+        f"# Pausa de la cola de decisiones — Issue #{n} / PR #{pr}",
+        "",
+        f"- **Cuándo:** {cuando.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+        f"- **Ronda que le tocaría:** {ronda} (tope blando {blando}, tope duro {duro})",
+        f"- **SHA revisado:** `{str(entrada.get('sha_revisado') or '')[:7]}`",
+        f"- **Decisiones de esta entrada:** {cantidad} (ronda anterior: {anterior_txt})",
+        "- **Motivo:** pausado: ronda " + str(ronda) + " supera el tope blando sin progreso; espera OK de Samuel",
+        "- **Qué hacer:** si Samuel está de acuerdo, volver a encolar estas decisiones con `--aprobado-samuel`.",
+        "",
+        "## Decisiones en espera",
+        "",
+    ] + [f"{i}. {d}" for i, d in enumerate(decisiones, 1)] + [""]
+    try:
+        os.makedirs(cfg.runs_dir, exist_ok=True)
+        nombre = f"pausa-cola-issue-{n}-pr-{pr}-ronda-{ronda}-{cuando.strftime('%Y%m%d-%H%M%S')}.md"
+        with open(os.path.join(cfg.runs_dir, nombre), "w", encoding="utf-8") as f:
+            f.write("\n".join(lineas))
+    except OSError as e:
+        log(cfg, f"cola: no pude escribir el reporte de la pausa: {e}")
+    try:
+        os.makedirs(cfg.agent_dir, exist_ok=True)
+        try:
+            with open(_archivo_pausas_avisadas(cfg), encoding="utf-8") as f:
+                avisadas = list(json.load(f) or [])
+        except (OSError, ValueError):
+            avisadas = []
+        avisadas.append(huella)
+        with open(_archivo_pausas_avisadas(cfg), "w", encoding="utf-8") as f:
+            json.dump(avisadas[-200:], f)  # solo guardamos las ultimas: alcanza para no repetir avisos
+    except OSError as e:
+        log(cfg, f"cola: no pude anotar la pausa avisada: {e}")
+
+
 # ---------------------------------------------------------------- Procesar una entrada
 
 def procesar_entrada(cfg: Config, cliente, entrada: dict, lock) -> str:
-    """Decide que hacer con UNA entrada. Devuelve 'corrida', 'descartada', 'tope' o 'pendiente'."""
+    """Decide que hacer con UNA entrada. Devuelve 'corrida', 'descartada', 'tope', 'pausada' o 'pendiente'."""
     if entrada.get("_invalida"):
         log(cfg, f"cola: descarto una entrada ilegible en {entrada['_clave']}")
         registrar_descarte(cfg, cliente, entrada, "entrada ilegible")
@@ -204,25 +360,46 @@ def procesar_entrada(cfg: Config, cliente, entrada: dict, lock) -> str:
         registrar_descarte(cfg, cliente, entrada, f"SHA viejo: head actual {head[:7]}")
         return "descartada"
 
-    tope = int(getattr(cfg, "max_rondas_auto", 3))
+    blando, duro = topes_de_rondas(cfg)
     hechas = rondas_corridas(cliente, pr)
-    if hechas >= tope:
-        log(cfg, f"cola: {etiqueta}: ya hubo {hechas} rondas automaticas (tope {tope}); "
+    proxima = hechas + 1
+    anterior = decisiones_ronda_anterior(leer_historial(cliente, pr), entrada)
+    decision = decidir_ronda(proxima, blando, duro, len(decisiones), anterior, aprobado_por_samuel(entrada))
+
+    if decision == TOPE_DURO:
+        log(cfg, f"cola: {etiqueta}: ya hubo {hechas} rondas automaticas (tope duro {duro}); "
                  f"NO corro otra, pongo '{LABEL_FAIL}' en el issue y espero a una persona")
         github.set_labels(cfg, n, [LABEL_FAIL], [], dry_run=False)
-        registrar_descarte(cfg, cliente, entrada, f"tope de {tope} rondas automaticas alcanzado")
+        registrar_descarte(cfg, cliente, entrada, f"tope duro de {duro} rondas automaticas alcanzado")
         return "tope"
+
+    if decision == PAUSA:
+        # No fallamos ni descartamos: la entrada queda en la cola esperando el OK de Samuel.
+        # Avisamos una sola vez por entrada para no llenar el log cada 15 minutos.
+        huella = huella_entrada(entrada)
+        if not pausa_ya_avisada(cfg, huella):
+            anterior_txt = "sin dato" if anterior is None else str(anterior)
+            log(cfg, f"cola: {etiqueta}: pausado: ronda {proxima} supera el tope blando sin progreso; "
+                     f"espera OK de Samuel (tope blando {blando}, duro {duro}; {len(decisiones)} decision(es), "
+                     f"la ronda anterior tuvo {anterior_txt}). Para seguir: reencolar con --aprobado-samuel")
+            anotar_pausa(cfg, entrada, huella, proxima, blando, duro, len(decisiones), anterior)
+        return "pausada"
 
     # Reservamos la ronda ANTES de correr: si el contenedor se corta a mitad, igual cuenta
     # y el tope sigue protegiendo contra loops infinitos.
-    ronda = int(cliente.comando("INCR", f"{PREFIJO_RONDAS}{pr}") or (hechas + 1))
+    ronda = int(cliente.comando("INCR", f"{PREFIJO_RONDAS}{pr}") or proxima)
+    anotar_historial(cliente, pr, ronda, entrada, len(decisiones))
+    motivo_auto = {AUTO: f"dentro del tope blando {blando}",
+                   AUTO_PROGRESO: f"supera el tope blando {blando} pero hay progreso: "
+                                  f"{len(decisiones)} decision(es) contra {anterior} de la ronda anterior",
+                   AUTO_APROBADO: f"supera el tope blando {blando} con OK de Samuel"}[decision]
     log(cfg, f"cola: {etiqueta}: aplico {len(decisiones)} decision(es) de {entrada.get('autor') or 'tito'} "
-             f"(ronda automatica {ronda} de {tope})")
+             f"(ronda automatica {ronda}; tope blando {blando}, duro {duro}; {motivo_auto})")
     if lock is not None:
         lock.anotar_issue(n)
 
     # El reporte de la corrida lee esto para contar que vino de la cola y que ronda es.
-    cfg.origen_corrida = {"origen": "cola", "pr": pr, "sha_revisado": sha, "ronda": ronda, "tope": tope,
+    cfg.origen_corrida = {"origen": "cola", "pr": pr, "sha_revisado": sha, "ronda": ronda, "tope": blando, "duro": duro, "motivo_auto": motivo_auto,
                           "autor": entrada.get("autor") or "tito"}
     try:
         github.ensure_labels(cfg, False)
@@ -267,6 +444,7 @@ def procesar_cola(cfg: Config, lock=None, cliente=None) -> bool:
 
     log(cfg, f"cola: hay {len(entradas)} entrada(s) de decisiones pendientes")
     marcar_reemplazadas(entradas)
+    pausadas = 0
     for entrada in entradas:
         try:
             resultado = procesar_entrada(cfg, cliente, entrada, lock)
@@ -275,6 +453,11 @@ def procesar_cola(cfg: Config, lock=None, cliente=None) -> bool:
         except ErrorCola as e:
             log(cfg, f"cola: error de Upstash procesando una entrada ({e}); la dejo para el proximo ciclo")
             return False
+        if resultado == "pausada":
+            pausadas += 1
         if resultado == "corrida":
             return True
+    # Las entradas pausadas no frenan el ciclo: seguimos con los issues nuevos como siempre.
+    if pausadas:
+        log(cfg, f"cola: {pausadas} entrada(s) pausada(s) esperando OK de Samuel; sigo con el ciclo normal")
     return False
