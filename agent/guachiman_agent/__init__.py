@@ -14,6 +14,7 @@ Organizado por responsabilidad para facilitar la lectura (y su uso en clase):
 - `trazas`: trazas opcionales hacia Arize Phoenix (span raíz por corrida, etapas y llamadas a Aider).
 - `aider_otel`: arranque de Aider con instrumentación de litellm para las trazas.
 - `candado`: candado global de corridas y carpeta de trabajo por issue.
+- `temporales`: carpetas temporales en el volumen de datos y su limpieza.
 - `pipeline`: receta corta (`procesar_issue` y `run_cycle`) que orquesta las etapas."""
 from . import (
     aider,

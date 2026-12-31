@@ -7,10 +7,12 @@ Incluye:
 - `es_cambio_visual`: detecta archivos visuales que requieren capturas con `scripts/pr-shots.sh`."""
 from __future__ import annotations
 
+import errno
 import os
 import re
+import shlex
 
-from . import config
+from . import config, temporales
 from .config import Config, Deadline, log, redact, tail
 from .git_ops import changed_files, git
 from .postproceso import archivos_go_tocados, es_ruta_sospechosa
@@ -101,6 +103,28 @@ def _solo_fallos_conocidos_de_entorno(cfg: Config, output: str) -> list[str]:
 
 
 def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
+    """Verifica usando una carpeta temporal del volumen de datos y la borra al terminar."""
+    try:
+        with temporales.usar(cfg, prefijo="verificacion-") as carpeta:
+            return _verificar(cfg, deadline, carpeta)
+    except config.AgentError as e:
+        causa = e.__cause__
+        if isinstance(causa, OSError) and e.reason.startswith("no pude crear la carpeta temporal del agente"):
+            text = f"$ preparar temporales\n{e.reason}"
+            if causa.errno == errno.EROFS and not temporales.es_error_de_disco(text):
+                text += " (Read-only file system)"
+            log(cfg, f"paso 4/6 verificar: {e.reason}")
+            return False, redact(text)
+        raise
+    except OSError as e:
+        if e.errno in (errno.EROFS, errno.ENOSPC, errno.EDQUOT):
+            text = f"$ preparar verificacion\n{e}"
+            log(cfg, f"paso 4/6 verificar: FALLO por un problema de disco: {e}")
+            return False, redact(text)
+        raise
+
+
+def _verificar(cfg: Config, deadline: Deadline, carpeta: str) -> tuple[bool, str]:
     """Corre lo mismo que el CI, dentro del contenedor: gofmt -l, go vet, go test y go build.
 
     - Pasa LIBGL_ALWAYS_SOFTWARE=1 tambien a go test para que tests bajo xvfb rendericen por software.
@@ -111,6 +135,9 @@ def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
     Devuelve (ok, salida). La salida se le pasa a Aider si algo falla.
     """
     envgo = {"CGO_ENABLED": "1", "LIBGL_ALWAYS_SOFTWARE": "1"}
+    binario = os.path.join(carpeta, "guachiman9-agent-bin")
+    hudshot = os.path.join(carpeta, "hudshot")
+    gm9 = os.path.join(carpeta, "gm9")
     output = []
     go_files = archivos_go_tocados(cfg)
     if go_files:
@@ -119,17 +146,17 @@ def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
         output.append(f"$ gofmt -l\n{fmt_proc.stdout.strip()}")
         if fmt_proc.returncode != 0 or unformatted:
             log(cfg, f"paso 4/6 verificar: FALLO 'gofmt -l' (archivos sin formatear: {', '.join(unformatted[:10])})")
-            return False, redact(tail("\n\n".join(output), cfg.log_chars))
+            return False, temporales.resumir_salida(output, cfg.log_chars)
 
     steps = [
         ("go vet ./...", ["go", "vet", "./..."]),
         ("go test ./...", ["go", "test", "./..."]),
-        ("go build ./cmd/client", ["go", "build", "-o", "/tmp/guachiman9-agent-bin", "./cmd/client"]),
+        ("go build ./cmd/client", ["go", "build", "-o", binario, "./cmd/client"]),
     ]
     for name, cmd in steps:
         proc = config.run(cmd, cwd=cfg.repo_dir, timeout=deadline.budget(cfg.test_timeout_min), extra_env=envgo)
         text = (proc.stdout or "") + (proc.stderr or "")
-        if proc.returncode != 0 and name == "go test ./...":
+        if proc.returncode != 0 and name == "go test ./..." and not temporales.es_error_de_disco(text):
             # Reintento unico para tests inestables (flaky).
             flaky_names, _, _ = extraer_fallos_go_test(text)
             etiqueta = ", ".join(flaky_names) if flaky_names else "go test"
@@ -150,24 +177,49 @@ def verificar(cfg: Config, deadline: Deadline) -> tuple[bool, str]:
                 continue
             output.append(f"$ {name}\n{final_text}")
             log(cfg, f"paso 4/6 verificar: FALLO '{name}' tambien en el reintento (codigo {retry.returncode})")
-            return False, redact(tail("\n\n".join(output), cfg.log_chars))
+            return False, temporales.resumir_salida(output, cfg.log_chars)
         output.append(f"$ {name}\n{text.strip()}")
         if proc.returncode != 0:
             log(cfg, f"paso 4/6 verificar: FALLO '{name}' (codigo {proc.returncode})")
-            return False, redact(tail("\n\n".join(output), cfg.log_chars))
+            return False, temporales.resumir_salida(output, cfg.log_chars)
     if cfg.smoke_enabled and os.path.exists("/usr/bin/xvfb-run") and os.path.exists(os.path.join(cfg.repo_dir, "scripts/ci-smoke.sh")):
-        proc = config.run(["go", "build", "-o", "/tmp/hudshot", "./cmd/hudshot"], cwd=cfg.repo_dir,
+        proc = config.run(["go", "build", "-o", hudshot, "./cmd/hudshot"], cwd=cfg.repo_dir,
                    timeout=deadline.budget(cfg.test_timeout_min), extra_env=envgo)
+        if proc.returncode != 0:
+            text = (proc.stdout or "") + (proc.stderr or "")
+            if temporales.es_error_de_disco(text):
+                output.append(f"$ go build ./cmd/hudshot\n{text.strip()}")
+                log(cfg, "paso 4/6 verificar: FALLO 'go build ./cmd/hudshot' por un problema de disco")
+                return False, temporales.resumir_salida(output, cfg.log_chars)
         if proc.returncode == 0:
-            config.run(["cp", "/tmp/guachiman9-agent-bin", "/tmp/gm9"])
-            proc = config.run(["bash", "scripts/ci-smoke.sh", "/tmp/agent-smoke"], cwd=cfg.repo_dir,
+            copia = config.run(["cp", binario, gm9])
+            if copia.returncode != 0:
+                text = (copia.stdout or "") + (copia.stderr or "")
+                if temporales.es_error_de_disco(text):
+                    output.append(f"$ cp gm9\n{text.strip()}")
+                    log(cfg, "paso 4/6 verificar: FALLO al copiar el binario para el smoke test")
+                    return False, temporales.resumir_salida(output, cfg.log_chars)
+            # El script del repo usa /tmp/gm9 y /tmp/hudshot en GitHub Actions.
+            # Ejecutamos una copia adaptada sin modificar archivos del repo.
+            with open(os.path.join(cfg.repo_dir, "scripts/ci-smoke.sh"), encoding="utf-8") as f:
+                script = f.read()
+            script, cambios = re.subn(r"/tmp/(gm9|hudshot)(?![\w./-])",
+                                      lambda m: shlex.quote(os.path.join(carpeta, m.group(1))), script)
+            salida = os.path.join(carpeta, "agent-smoke")
+            cmd = (["bash", "-c", script, "scripts/ci-smoke.sh", salida] if cambios
+                   else ["bash", "scripts/ci-smoke.sh", salida])
+            proc = config.run(cmd, cwd=cfg.repo_dir,
                        timeout=deadline.budget(cfg.test_timeout_min),
                        extra_env={**envgo, "LIBGL_ALWAYS_SOFTWARE": "1"})
             if proc.returncode != 0:
                 text = (proc.stdout or "") + (proc.stderr or "")
+                text = temporales.compactar_errores(text)
                 output.append(f"$ bash scripts/ci-smoke.sh\n{text.strip()}")
-                log(cfg, "paso 4/6 verificar: FALLO el smoke test (el juego no arranca o no renderiza)")
-                return False, redact(tail("\n\n".join(output), cfg.log_chars))
+                if temporales.es_error_de_disco(text):
+                    log(cfg, "paso 4/6 verificar: FALLO el smoke test por un problema de disco del contenedor")
+                else:
+                    log(cfg, "paso 4/6 verificar: FALLO el smoke test (el juego no arranca o no renderiza)")
+                return False, temporales.resumir_salida(output, cfg.log_chars)
             output.append("$ bash scripts/ci-smoke.sh\nok")
     log(cfg, "paso 4/6 verificar: OK (go vet, go test, go build" + (" y smoke test" if any("ci-smoke" in o for o in output) else "") + ")")
     return True, redact("\n\n".join(output))

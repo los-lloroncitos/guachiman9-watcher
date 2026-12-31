@@ -980,6 +980,23 @@ Desde r13.2:
   reemplaza a la vieja.
 - **Autor real:** los logs de la ronda nombran al autor de la entrada de la cola (por ejemplo Tito), no siempre a Samuel.
 
+### Archivos temporales del agente (r13.3)
+
+En el PR #296, /tmp quedó de solo lectura durante el smoke test. El script no pudo borrar los cuadros
+grabados y después fallaron `go vet ./...` y la finalización del PR. El agente además le pidió a Aider
+que corrigiera el código del juego por ese error.
+
+Desde r13.3, cada ciclo crea una carpeta temporal en `data/agent/tmp/`. Python, Go, Aider y los
+tests la usan mediante `TMPDIR`, `TMP`, `TEMP` y `GOTMPDIR`. La verificación guarda ahí sus binarios
+y las imágenes del smoke test, y ejecuta una copia adaptada de `scripts/ci-smoke.sh` sin modificar el repo.
+Cada verificación borra su carpeta al terminar, y cada ciclo borra la suya incluso si ocurre un error o un corte.
+Si el proceso se termina a la fuerza, el siguiente ciclo real borra los restos de ciclos anteriores.
+
+Si la verificación detecta un sistema de archivos de solo lectura o falta de espacio, el PR queda en borrador
+y el agente no le pide a Aider cambios de código por ese problema. Esto no evita que se llene el disco de la Mac:
+si el volumen de datos no tiene espacio, hay que liberar espacio antes de volver a ejecutar el agente.
+Para instalar este cambio hay que reconstruir la imagen del agente (`docker compose up -d --build agent`).
+
 ### Pruebas
 
 ```bash

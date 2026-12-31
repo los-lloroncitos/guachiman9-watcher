@@ -2531,3 +2531,150 @@ class TestRondaSinCambios(ColaHelpers, Base):
         logs = self.logs_agente()
         self.assertIn("aplicando 1 decision(es) de tito", logs)
         self.assertNotIn("decision(es) de Samuel", logs)
+
+
+# ---------------------------------------------------------------- r13.3: /tmp de solo lectura
+class TestTemporalesDatos(Base):
+    def setUp(self):
+        super().setUp()
+        from guachiman_agent import temporales
+        self.temporales = temporales
+        self.base = os.path.abspath(os.path.join(self.cfg.agent_dir, "tmp"))
+        os.makedirs(os.path.join(self.cfg.repo_dir, "scripts"), exist_ok=True)
+
+    def preparar_smoke(self):
+        self.cfg.smoke_enabled = True
+        script = os.path.join(self.cfg.repo_dir, "scripts", "ci-smoke.sh")
+        contenido = (
+            "set -euo pipefail\n"
+            'mkdir -p "$1"\n'
+            "RAW=$(mktemp -d)\n"
+            '/tmp/gm9\n'
+            '/tmp/hudshot -out "$1"\n'
+            'test -n "$RAW"\n'
+            'rm -rf "$RAW"\n'
+        )
+        with open(script, "w", encoding="utf-8") as f:
+            f.write(contenido)
+        return script, contenido
+
+    def mundo_real_archivos(self, error_smoke=None):
+        vistos = []
+        real_run = self.real_run
+
+        def correr(cmd, cwd=None, timeout=600, extra_env=None):
+            vistos.append((list(cmd), tempfile.gettempdir()))
+            if cmd[:2] == ["go", "build"] and "-o" in cmd:
+                dest = cmd[cmd.index("-o") + 1]
+                with open(dest, "w", encoding="utf-8") as f:
+                    f.write('#!/bin/bash\necho ok > "$TMPDIR/binario-ejecutado"\n')
+                os.chmod(dest, 0o755)
+                return cp(cmd)
+            if cmd[0] == "cp" or cmd[0] == "bash":
+                if cmd[0] == "bash" and error_smoke is not None:
+                    with open(os.path.join(cmd[-1] + ".tmp"), "w") as f:
+                        f.write("resto")
+                    return cp(cmd, 1, "", error_smoke)
+                return real_run(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+            return self.world(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        return correr, vistos
+
+    real_run = staticmethod(agent.config.run)
+
+    def run_con_archivos(self, error_smoke=None):
+        correr, vistos = self.mundo_real_archivos(error_smoke)
+        with mock.patch.object(agent.config, "run", side_effect=correr):
+            resultado = agent.verificar(self.cfg, agent.Deadline(5))
+        return resultado, vistos
+
+    def test_verificacion_y_smoke_usan_datos_y_limpian(self):
+        script, contenido = self.preparar_smoke()
+        previo = ({k: os.environ.get(k) for k in ("TMPDIR", "TMP", "TEMP", "GOTMPDIR")}, tempfile.tempdir)
+        (ok, out), vistos = self.run_con_archivos()
+        self.assertTrue(ok, out)
+        for cmd, temp in vistos:
+            self.assertTrue(temp.startswith(self.base + os.sep), (cmd, temp))
+            self.assertFalse(any(a in ("/tmp/guachiman9-agent-bin", "/tmp/gm9", "/tmp/hudshot", "/tmp/agent-smoke") for a in cmd))
+        self.assertTrue(any(cmd[0] == "bash" for cmd, _ in vistos))
+        with open(script, encoding="utf-8") as f:
+            self.assertEqual(f.read(), contenido)
+        self.assertEqual(os.listdir(self.base), [])
+        self.assertEqual(previo, ({k: os.environ.get(k) for k in previo[0]}, tempfile.tempdir))
+
+    def test_error_de_disco_no_pide_arreglos_al_modelo(self):
+        self.world.vet_results = [1]
+        self.world.vet_err = "go: creating work dir: mkdir /tmp/go-build2426395474: read-only file system"
+        self.world.issues = [issue(121, ["agente"])]
+        agent.run_cycle(self.cfg)
+        self.assertEqual(self.world.aider_calls, 1)
+        logs = ""
+        if os.path.isdir(self.cfg.logs_dir):
+            for nombre in os.listdir(self.cfg.logs_dir):
+                if nombre.endswith(".log"):
+                    with open(os.path.join(self.cfg.logs_dir, nombre), encoding="utf-8") as f:
+                        logs += f.read()
+        self.assertIn("no le pido cambios de codigo a Aider", logs)
+        self.assertEqual(os.listdir(self.base), [])
+
+    def test_go_test_sin_espacio_no_reintenta_como_flaky(self):
+        original = self.world
+        llamadas = []
+
+        def correr(cmd, cwd=None, timeout=600, extra_env=None):
+            if cmd[:2] == ["go", "test"]:
+                llamadas.append(cmd)
+                return cp(cmd, 1, "", "write /data/x: no space left on device")
+            return original(cmd, cwd=cwd, timeout=timeout, extra_env=extra_env)
+
+        with mock.patch.object(agent.config, "run", side_effect=correr):
+            ok, out = agent.verificar(self.cfg, agent.Deadline(5))
+        self.assertFalse(ok)
+        self.assertEqual(len(llamadas), 1)
+        self.assertIn("no space left on device", out)
+
+    def test_smoke_fallido_compacta_errores_y_limpia(self):
+        self.preparar_smoke()
+        errores = "\n".join(
+            f"rm: cannot remove '/tmp/tmp.x/frame_{i:06d}.png': Read-only file system" for i in range(400)
+        )
+        self.cfg.log_chars = 30
+        (ok, out), _ = self.run_con_archivos(errores + "\n" + "x" * 100)
+        self.assertFalse(ok)
+        self.assertTrue(self.temporales.es_error_de_disco(out), out)
+        self.assertEqual(os.listdir(self.base), [])
+
+        self.cfg.log_chars = 6000
+        (ok, out), _ = self.run_con_archivos(errores)
+        self.assertFalse(ok)
+        self.assertIn("399 error(es) adicional(es)", out)
+        self.assertTrue(self.temporales.es_error_de_disco(out))
+
+    def test_corte_restaura_entorno_y_limpia(self):
+        previo = tempfile.tempdir
+        with self.assertRaises(agent.Interrupted):
+            with self.temporales.usar(self.cfg) as externo:
+                with self.temporales.usar(self.cfg, prefijo="verificacion-") as interno:
+                    self.assertEqual(os.path.dirname(interno), externo)
+                    with tempfile.NamedTemporaryFile() as f:
+                        self.assertEqual(os.path.dirname(f.name), interno)
+                    raise agent.checkpoints.Interrupted(15)
+        self.assertEqual(tempfile.tempdir, previo)
+        self.assertEqual(os.listdir(self.base), [])
+
+    def test_limpia_restos_de_ciclo_anterior_sin_tocar_otros_archivos(self):
+        resto = os.path.join(self.base, "ciclo-anterior")
+        otro = os.path.join(self.base, "conservar")
+        os.makedirs(resto)
+        os.makedirs(otro)
+        agent.run_cycle(self.cfg)
+        self.assertFalse(os.path.exists(resto))
+        self.assertTrue(os.path.isdir(otro))
+
+    def test_si_no_se_puede_crear_temporal_informa_fallo(self):
+        import errno
+        with mock.patch.object(self.temporales.tempfile, "mkdtemp",
+                               side_effect=OSError(errno.EROFS, "Read-only file system")):
+            ok, out = agent.verificar(self.cfg, agent.Deadline(5))
+        self.assertFalse(ok)
+        self.assertTrue(self.temporales.es_error_de_disco(out))

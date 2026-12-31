@@ -4,11 +4,12 @@ Este archivo existe para que cualquiera (por ejemplo, alumnos de AI Engineering)
 entender el flujo completo sin bucear en 2.500 líneas: cada paso delega en `etapas.py`."""
 from __future__ import annotations
 
-from . import candado, checkpoints, config, etapas, git_ops, github, mecanicos, prompts, terminar
+from . import candado, checkpoints, config, etapas, git_ops, github, mecanicos, prompts, temporales, terminar
 from .checkpoints import Interrupted
 from .config import AgentError, Config, LABEL_DOING, LABEL_FAIL, SafetyError, log, now_local, redact, tail
 
 
+@temporales.con_temporales
 def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart: bool = False,
                    decisions: list[str] | None = None) -> bool:
     """Recorre las etapas de un issue en orden usando checkpoints. Devuelve True si terminó con PR."""
@@ -131,7 +132,11 @@ def run_cycle(cfg: Config, dry_run: bool = False, only: int | None = None, resta
     if not lock.tomar(esperar=not polling):
         return
     try:
-        _run_cycle_con_candado(cfg, dry_run, only, restart, decisions, lock, polling=polling)
+        # r13.3: ya tenemos el candado, asi que podemos borrar restos de un corte anterior.
+        if not dry_run:
+            temporales.limpiar_restos(cfg)
+        with temporales.usar(cfg):
+            _run_cycle_con_candado(cfg, dry_run, only, restart, decisions, lock, polling=polling)
     finally:
         lock.soltar()
 

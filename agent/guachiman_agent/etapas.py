@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import time
 
+from . import temporales
 from . import aider, checkpoints, config, git_ops, github, limpieza, mecanicos, postproceso, prompts, reporte, trazas, verificacion
 from .checkpoints import (
     Interrupted,
@@ -266,6 +267,10 @@ def etapa_verificar(run: Run) -> None:
     ok, out = verificacion.verificar(cfg, run.deadline)
     fixes = int(cp.get("fix_iterations", 0))
     while not ok and fixes < cfg.max_fix_iterations:
+        if temporales.es_error_de_disco(out):
+            log(cfg, "la verificacion fallo por un problema del disco o de una carpeta de solo lectura; "
+                     "no le pido cambios de codigo a Aider")
+            break
         if run.deadline.remaining() <= 15:
             log(cfg, "queda muy poco tiempo de issue; paso directo a abrir PR borrador")
             break
@@ -302,6 +307,8 @@ def etapa_verificar(run: Run) -> None:
         paso = verificacion.paso_fallido_de_salida(out)
         cp["tests_failed_step"] = paso
         cp["tests_reason"] = f"fallo '{paso}' en la verificacion local despues de {fixes} intento(s) de arreglo"
+        if temporales.es_error_de_disco(out):
+            cp["tests_reason"] += "; problema de disco o carpeta de solo lectura en el contenedor"
         run.failure = {"reason": cp["tests_reason"], "failed_step": paso, "log_text": out}
     run.mark("tests_run", tests_ok=ok)
     run.report.registrar_etapa(
