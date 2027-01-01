@@ -89,6 +89,15 @@ def _paso_diff_minimo(run) -> list[str]:
         run.report.registrar_postproceso("diff minimo deshecho: la verificacion fallo despues de limpiar")
         return []
     git_ops.commit_cambios(cfg, run.branch, f"style: diff minimo, sin cambios de solo espacios en #{run.n}\n\nRefs #{run.n}.")
+    # r13.4: el diff minimo tambien pasa por la puerta antes del push.
+    from . import ajustes_r134
+    ok_puerta, salida_puerta = ajustes_r134.puerta_antes_del_push(run)
+    if not ok_puerta:
+        git_ops.git(cfg, "reset", "--hard", antes, check=False)
+        git_ops.git(cfg, "clean", "-fd", check=False)
+        log(cfg, "terminar: la limpieza de diff minimo no paso la puerta antes del push; la deshice y no pusheo")
+        run.report.registrar_postproceso("diff minimo deshecho: no paso la puerta antes del push")
+        return []
     git_ops.push_rama(cfg, run.branch, dry_run=False)
     run.report.registrar_postproceso("diff minimo: restaure cambios de solo espacios en " + ", ".join(corregidos))
     log(cfg, f"terminar: diff minimo aplicado en {', '.join(corregidos)} y verificado (gofmt, vet, test, build)")

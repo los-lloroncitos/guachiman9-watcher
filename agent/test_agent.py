@@ -96,6 +96,9 @@ class FakeWorld:
         if a[0] == "checkout" and len(a) == 2 and not a[1].startswith("--"):
             self.branch = a[1]
             return cp(cmd)
+        if a[:2] == ["diff", "--name-only"] and self.committed and self.aider_changes:
+            # r13.4: como git real, el diff de la rama lista lo que Aider cambio y ya se commiteo.
+            return cp(cmd, 0, "pkg/x.go\n")
         if a[0] == "show-ref":
             return cp(cmd, 0 if self.local_branch else 1)
         if a[:2] == ["ls-remote", "--exit-code"]:
@@ -268,24 +271,21 @@ class TestCiclo(Base):
         self.assertEqual(len(aider), 2)  # implementacion + 1 fix
         self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)
 
-    def test_falla_definitiva_abre_pr_borrador(self):
-        # Antes no habia PR si los tests fallaban; ahora queda un PR borrador para revisar.
+    def test_falla_definitiva_no_pushea_ni_abre_pr(self):
+        # r13.4: si los tests siguen fallando despues de los arreglos, no se sube codigo roto.
         self.world.issues = [issue(10, ["agente"])]
         self.world.test_results = [1]
         agent.run_cycle(self.cfg)
         aider = [c for c in self.world.calls if c[0] == "aider"]
         self.assertEqual(len(aider), 3)  # implementacion + 2 fixes
-        creates = self.world.gh_calls("pr", "create")
-        self.assertEqual(len(creates), 1)
-        self.assertIn("--draft", creates[0])
-        body = creates[0][creates[0].index("--body") + 1]
-        self.assertIn("Trabajo incompleto", body)
-        self.assertIn("FAIL: TestX", body)
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        self.assertEqual(self.world.git_calls("push"), [])
+        agregados = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
+        self.assertTrue(any("agente:fallo" in e for e in agregados))
         # Por regla del equipo (AGENT_COMMENTS=false por defecto), no comenta en GitHub.
         self.assertEqual(self.world.gh_calls("issue", "comment"), [])
         edits = [" ".join(c) for c in self.world.gh_calls("issue", "edit")]
         self.assertTrue(any("--add-label agente:fallo" in e for e in edits))
-        self.assertTrue(any("--add-label agente:pr-abierto" in e for e in edits))
         self.assertTrue(any("--remove-label agente:en-curso" in e for e in edits))
 
     def test_aider_no_cambia_nada(self):
@@ -405,13 +405,13 @@ class TestCheckpoints(Base):
         self.assertEqual(cp["pr"]["number"], 300)
         self.assertEqual(cp["attempts"], 1)
 
-    def test_wip_se_sube_antes_de_verificar(self):
+    def test_wip_no_se_sube_antes_de_verificar(self):
+        # r13.4: el WIP queda local; el primer push va despues de go test.
         self.world.issues = [issue(246, ["agente"])]
         agent.run_cycle(self.cfg)
-        nombres = [(c[0], c[1] if len(c) > 1 else "") for c in self.world.calls]
         primer_push = next(i for i, c in enumerate(self.world.calls) if c[:2] == ["git", "push"])
         primer_test = next(i for i, c in enumerate(self.world.calls) if c[:2] == ["go", "test"])
-        self.assertLess(primer_push, primer_test)
+        self.assertLess(primer_test, primer_push)
 
 
 class TestResume(Base):
@@ -682,19 +682,16 @@ class TestArreglosReales(Base):
         self.assertIn("Hacer algo", prompt)
         self.assertIn("cmd/client/screens/radio_banner.go", prompt)
 
-    def test_fix_sin_cambios_corta_reintentos_y_abre_borrador(self):
+    def test_fix_sin_cambios_corta_reintentos_y_no_pushea(self):
         self.world.issues = [issue(203, ["agente"])]
         self.world.vet_results = [1]
         self.world.aider_fix_changes = False
         agent.run_cycle(self.cfg)
         aider_calls = [c for c in self.world.calls if c[0] == "aider"]
         self.assertEqual(len(aider_calls), 3)  # implementacion + fix-1 + reintento de fix-1 (no gasta fix-2)
-        creates = self.world.gh_calls("pr", "create")
-        self.assertEqual(len(creates), 1)
-        self.assertIn("--draft", creates[0])
-        body = creates[0][creates[0].index("--body") + 1]
-        self.assertIn("Paso que fallo: `go vet ./...`", body)
-        self.assertNotIn("Verificado en el contenedor del agente: `go vet ./...`", body)
+        # r13.4: sin push ni PR si la verificacion sigue fallando.
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        self.assertEqual(self.world.git_calls("push"), [])
 
     def test_ensure_clone_config_idempotente_en_repo_git_real(self):
         # Usamos git real (sin FakeWorld) para comprobar que correr ensure_clone varias veces
@@ -1488,10 +1485,9 @@ class TestFeedbackTitoRonda3(Base):
 
         with mock.patch.object(agent.config, "run", side_effect=sucio):
             agent.run_cycle(self.cfg)
-        creates = self.world.gh_calls("pr", "create")
-        self.assertEqual(len(creates), 1)
-        self.assertIn("--draft", creates[0])
-        self.assertIn("gofmt", creates[0][creates[0].index("--body") + 1])
+        # r13.4: gofmt sucio hace fallar la verificacion, asi que no se pushea ni se abre PR.
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        self.assertEqual(self.world.git_calls("push"), [])
 
     # ---- 4. Markdown
     def test_markdown_restaura_crlf_y_espacios_como_en_287(self):
@@ -2678,3 +2674,148 @@ class TestTemporalesDatos(Base):
             ok, out = agent.verificar(self.cfg, agent.Deadline(5))
         self.assertFalse(ok)
         self.assertTrue(self.temporales.es_error_de_disco(out))
+
+
+class TestAjustesR134(Base):
+    """r13.4: issue de formato, alcance de 'Archivos probables' y puerta antes del push."""
+
+    def _con_body(self, body):
+        orig = self.world.gh
+
+        def gh(cmd):
+            if cmd[1:3] == ["issue", "view"]:
+                n = int(cmd[3])
+                it = next(i for i in self.world.issues if i["number"] == n)
+                self.world.calls.append(list(cmd))
+                return cp(cmd, 0, json.dumps({**it, "body": body, "comments": []}))
+            return orig(cmd)
+        return mock.patch.object(self.world, "gh", side_effect=gh)
+
+    def logs(self):
+        partes = []
+        for f in sorted(os.listdir(self.cfg.logs_dir)):
+            if f.startswith("agente-") and f.endswith(".log"):
+                with open(os.path.join(self.cfg.logs_dir, f), encoding="utf-8") as fh:
+                    partes.append(fh.read())
+        return "\n".join(partes)
+
+    # ---- 1. Issue de formato
+    def test_detecta_issue_de_formato_por_label_y_por_titulo(self):
+        from guachiman_agent import ajustes_r134 as a
+        self.assertTrue(a.es_issue_de_formato({"title": "algo", "labels": [{"name": "agente:formato"}]}))
+        self.assertTrue(a.es_issue_de_formato({"title": "algo", "labels": [{"name": "Formato"}]}))
+        self.assertTrue(a.es_issue_de_formato({"title": "chore(style): ordenar imports", "labels": []}))
+        self.assertTrue(a.es_issue_de_formato({"title": "Chore: pasar GOFMT en screens", "labels": []}))
+        self.assertFalse(a.es_issue_de_formato({"title": "feat(ui): fondo por auto", "labels": [{"name": "agente"}]}))
+
+    def test_issue_de_formato_conserva_cambios_de_solo_espacios(self):
+        from guachiman_agent import ajustes_r134 as a
+        from guachiman_agent import diff_minimo
+        cfg = self.cfg
+        a.marcar_issue_de_formato(cfg, {"number": 1, "title": "chore(style): gofmt", "labels": []})
+        self.assertTrue(a.conservar_formato(cfg))
+        with mock.patch.object(diff_minimo, "archivos_en_rama_raw", side_effect=AssertionError("no debe mirar archivos")):
+            self.assertEqual(diff_minimo.limpiar_diff_minimo(cfg), [])
+        self.assertEqual(agent.detectar_y_limpiar_ruido_formato(cfg, paths=["doc.txt"]), [])
+        # El issue siguiente, que no es de formato, vuelve a limpiar.
+        a.marcar_issue_de_formato(cfg, {"number": 2, "title": "feat: otra cosa", "labels": []})
+        self.assertFalse(a.conservar_formato(cfg))
+
+    def test_issue_de_formato_por_label_en_corrida(self):
+        from guachiman_agent import ajustes_r134 as a
+        self.world.issues = [issue(40, ["agente", "agente:formato"], title="chore: formato")]
+        agent.run_cycle(self.cfg)
+        self.assertTrue(a.conservar_formato(self.cfg))
+        self.assertIn("es un issue de formato", self.logs())
+
+    # ---- 2. Clon por issue (#287): ya cubierto por TestCandadoYCarpetaPorIssue.test_cada_issue_usa_su_propia_carpeta
+
+    # ---- 4. Archivos probables
+    def test_parsea_archivos_probables(self):
+        from guachiman_agent import ajustes_r134 as a
+        bt = chr(96)
+        spec = ("## Objetivo\nAlgo\n\n## Archivos probables\n- " + bt + "cmd/client/screens/select_bg.go" + bt
+                + "\n- cmd/client/screens/select_car.go (sale de aca)\n\n## Criterio\n- otro.go\n")
+        self.assertEqual(a.parsear_archivos_probables(spec),
+                         ["cmd/client/screens/select_bg.go", "cmd/client/screens/select_car.go"])
+        negrita = "**Archivos probábles**\n* " + bt + "pkg/a_b.go" + bt + "\n1. pkg/c.go\n"
+        self.assertEqual(a.parsear_archivos_probables(negrita), ["pkg/a_b.go", "pkg/c.go"])
+        self.assertIsNone(a.parsear_archivos_probables("## Objetivo\n- x.go"))
+        self.assertTrue(a.ruta_permitida("pkg/c_test.go", ["pkg/c.go"]))
+        self.assertTrue(a.ruta_permitida("pkg/c.go", ["pkg/c.go"]))
+        self.assertFalse(a.ruta_permitida("pkg/d_test.go", ["pkg/c.go"]))
+        self.assertFalse(a.ruta_permitida("otro/c.go", ["pkg/c.go"]))
+
+    def test_fuera_de_alcance_se_revierte_y_no_se_pushea(self):
+        bt = chr(96)
+        self.world.issues = [issue(41, ["agente"])]
+        self.world.aider_fix_changes = False
+        body = "Hacer algo\n\n## Archivos probables\n- " + bt + "pkg/permitido.go" + bt + "\n"
+        with self._con_body(body):
+            agent.run_cycle(self.cfg)
+        self.assertEqual(self.world.git_calls("push"), [])
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+        logs = self.logs()
+        self.assertIn("alcance de archivos", logs)
+        self.assertIn("pkg/x.go", logs)
+        # Hubo un intento de arreglo que recibio el detalle del alcance.
+        prompts = []
+        for c in self.world.calls:
+            if c[0] == "aider":
+                with open(c[c.index("--message-file") + 1], encoding="utf-8") as f:
+                    prompts.append(f.read())
+        self.assertTrue(any("Archivos probables" in p for p in prompts[1:]))
+
+    def test_dentro_de_alcance_publica(self):
+        bt = chr(96)
+        self.world.issues = [issue(42, ["agente"])]
+        body = "## Archivos probables\n- " + bt + "pkg/x.go" + bt + "\n"
+        with self._con_body(body):
+            agent.run_cycle(self.cfg)
+        self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)
+        self.assertTrue(self.world.git_calls("push"))
+
+    def test_sin_seccion_no_controla_alcance(self):
+        self.world.issues = [issue(43, ["agente"])]
+        agent.run_cycle(self.cfg)
+        self.assertIn("no tiene seccion 'Archivos probables'", self.logs())
+        self.assertEqual(len(self.world.gh_calls("pr", "create")), 1)
+
+    # ---- 3. Puerta antes del push
+    def test_puerta_corre_vet_y_test_de_paquetes_tocados_antes_del_push(self):
+        self.world.issues = [issue(44, ["agente"])]
+        agent.run_cycle(self.cfg)
+        calls = self.world.calls
+        push = next(i for i, c in enumerate(calls) if c[:2] == ["git", "push"])
+        vets = [i for i, c in enumerate(calls[:push]) if c[:3] == ["go", "vet", "./..."]]
+        self.assertTrue(vets, "go vet ./... antes del push")
+        self.assertTrue(any(c[:2] == ["go", "test"] for c in calls[:push]))
+
+    def test_puerta_falla_en_publicar_no_pushea(self):
+        # La verificacion pasa, pero el vet de la puerta final falla: no se sube nada.
+        self.world.issues = [issue(45, ["agente"])]
+        self.world.vet_results = [0, 1]
+        self.world.aider_fix_changes = False
+        agent.run_cycle(self.cfg)
+        self.assertEqual(self.world.git_calls("push"), [])
+        self.assertEqual(self.world.gh_calls("pr", "create"), [])
+
+    def test_ronda_de_decisiones_con_verificacion_fallida_no_pushea(self):
+        self.world.issues = [issue(195, ["agente", "agente:pr-abierto", "audio"],
+                                   title="enhancement(audio): feature flags para la música")]
+        self.world.open_prs = [{
+            "number": 287, "url": "https://github.com/los-lloroncitos/guachiman9/pull/287",
+            "headRefName": "agente/195-feature-flags-para-la-musica", "isDraft": True,
+        }]
+        self.world.remote_branch = True
+        self.world.test_results = [1]
+        agent.run_cycle(self.cfg, only=195, decisions=["cambiar algo"])
+        self.assertEqual(self.world.git_calls("push"), [])
+
+    def test_error_de_disco_en_la_puerta_no_pide_arreglos(self):
+        from guachiman_agent import ajustes_r134 as a
+        self.cfg.repo_dir = self.tmp.name
+        with mock.patch.object(agent.config, "run", side_effect=OSError(30, "Read-only file system")):
+            ok, out = a.verificar_antes_de_push(self.cfg, agent.Deadline(5))
+        self.assertFalse(ok)
+        self.assertIn("Read-only", out)

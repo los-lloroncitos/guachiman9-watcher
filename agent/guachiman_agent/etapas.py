@@ -87,24 +87,19 @@ def cp_summary(run: Run) -> str:
 
 
 def guardar_wip(run: Run, mensaje: str) -> bool:
-    """Commitea lo pendiente (saneando antes) y, en corridas reales, lo sube enseguida.
+    """Commitea lo pendiente (saneando antes) en la rama local. NO hace push.
 
-    Por qué tan temprano: si el contenedor se corta después, el trabajo ya está en GitHub
-    y se puede revisar o retomar. Un push que falla no tira abajo el issue: se reintenta
-    en la etapa de push final."""
+    Por qué sin push (r13.4): antes el WIP se subía apenas Aider terminaba, antes de verificar.
+    Así podía llegar a GitHub código que no pasaba go vet o los tests. Ahora el trabajo queda
+    commiteado en el clon del issue (data/agent/work/issue-<n>), que sobrevive a un corte del
+    contenedor, y solo se sube en etapa_publicar, después de pasar la puerta antes del push."""
     cfg = run.cfg
     git_ops.asegurar_en_rama(cfg, run.branch)
     nuevo = git_ops.commit_cambios(cfg, run.branch, mensaje)
     if nuevo:
-        log(cfg, f"commit WIP en {run.branch}: {mensaje.splitlines()[0]}")
+        log(cfg, f"commit WIP local en {run.branch} (se sube recien despues de verificar): {mensaje.splitlines()[0]}")
     if not run.done("committed") and git_ops.commits_ahead(cfg) > 0:
         run.mark("committed")
-    if not run.dry_run and git_ops.commits_ahead(cfg) > 0 and nuevo:
-        try:
-            git_ops.push_rama(cfg, run.branch, dry_run=False)
-            run.mark("pushed")
-        except AgentError as e:
-            log(cfg, f"aviso: no pude subir el WIP todavia ({e.reason}); lo reintento al final")
     return nuevo
 
 
@@ -263,8 +258,14 @@ def etapa_verificar(run: Run) -> None:
         run.report.registrar_etapa("verificar", inicio, time.monotonic() - t0,
                                    "retomado (OK)" if cp.get("tests_ok") else "retomado (FALLO)")
         return
+    from . import ajustes_r134
     git_ops.asegurar_en_rama(cfg, run.branch)
     ok, out = verificacion.verificar(cfg, run.deadline)
+    if ok:
+        # r13.4: si go esta bien, igual controlamos que el diff respete "Archivos probables".
+        ok_alcance, detalle_alcance = ajustes_r134.controlar_alcance_de_archivos(run)
+        if not ok_alcance:
+            ok, out = False, "$ alcance de archivos (Archivos probables)\n" + detalle_alcance
     fixes = int(cp.get("fix_iterations", 0))
     while not ok and fixes < cfg.max_fix_iterations:
         if temporales.es_error_de_disco(out):
@@ -289,9 +290,13 @@ def etapa_verificar(run: Run) -> None:
             postproceso.postprocesar_cambios_aider(cfg, report=run.report)
         hubo_cambios = guardar_wip(run, f"wip: arreglo {fixes} del agente local en #{run.n}\n\nRefs #{run.n}.")
         if not hubo_cambios:
-            log(cfg, f"el intento de arreglo {fixes} no modifico ningun archivo; corto los reintentos y paso a PR borrador")
+            log(cfg, f"el intento de arreglo {fixes} no modifico ningun archivo; corto los reintentos")
             break
         ok, out = verificacion.verificar(cfg, run.deadline)
+        if ok:
+            ok_alcance, detalle_alcance = ajustes_r134.controlar_alcance_de_archivos(run)
+            if not ok_alcance:
+                ok, out = False, "$ alcance de archivos (Archivos probables)\n" + detalle_alcance
 
     flaky = verificacion.extraer_flaky_de_salida(out)
     env_fails = verificacion.extraer_env_failures_de_salida(out)
@@ -510,6 +515,49 @@ cablear_simbolos_sueltos = limpiar_simbolos_sin_uso
 
 
 @trazas.etapa_trazada('publicar')
+def puerta_de_publicacion(run: Run) -> bool:
+    """Corre la puerta antes del push; si falla, usa los intentos de arreglo que queden en la ronda.
+
+    Devuelve True si se puede pushear. Si sigue fallando, deja run.failure y aplica la salida
+    "sin push" (salvo en dry-run, que nunca pushea). Los errores de disco no se le pasan a Aider."""
+    from . import ajustes_r134
+    cfg, cp = run.cfg, run.cp
+    ok, out = ajustes_r134.puerta_antes_del_push(run)
+    fixes = int(cp.get("fix_iterations", 0))
+    while not ok and fixes < cfg.max_fix_iterations:
+        if temporales.es_error_de_disco(out):
+            log(cfg, "puerta antes del push: fallo por un problema del disco o de solo lectura; no le pido cambios a Aider")
+            break
+        if run.deadline.remaining() <= 15:
+            break
+        fixes += 1
+        cp["fix_iterations"] = fixes
+        save_checkpoint(cfg, cp, run.dry_run)
+        paso = verificacion.paso_fallido_de_salida(out)
+        fix_files = verificacion.archivos_para_fix(cfg, out)
+        log(cfg, f"puerta antes del push: le paso a Aider la salida de '{paso}' (intento {fixes}/{cfg.max_fix_iterations})")
+        try:
+            aider.implementar_con_reintento_si_no_edita(cfg, run.issue, prompts.build_fix_prompt(cfg, run.issue, paso, out, fix_files),
+                                                       run.deadline, f"fix-puerta-{fixes}", files=fix_files, report=run.report)
+        except AgentError as e:
+            log(cfg, f"el intento de arreglo {fixes} fallo: {e.reason}")
+        postproceso.postprocesar_cambios_aider(cfg, report=run.report)
+        guardar_wip(run, f"wip: arreglo {fixes} del agente local en #{run.n}\n\nRefs #{run.n}.")
+        ok, out = ajustes_r134.puerta_antes_del_push(run)
+    if ok:
+        return True
+    paso = verificacion.paso_fallido_de_salida(out)
+    run.failure = {"reason": f"fallo '{paso}' en la puerta antes del push despues de {fixes} intento(s) de arreglo",
+                   "failed_step": paso, "log_text": out}
+    cp["tests_ok"] = False
+    cp["tests_reason"] = run.failure["reason"]
+    if run.dry_run:
+        log(cfg, f"[dry-run] {run.failure['reason']}; en una corrida real no habria push")
+        return True
+    ajustes_r134.no_publicar_por_verificacion(run)
+    return False
+
+
 def etapa_publicar(run: Run) -> None:
     """Sanea, chequea alcance/formato/capturas/decisiones, hace push final y abre/actualiza el PR."""
     cfg = run.cfg
@@ -589,6 +637,11 @@ def etapa_publicar(run: Run) -> None:
     if reemplazados:
         run.report.replaced_prs = reemplazados
         log(cfg, f"el issue #{n} tiene PR(s) anterior(es) del agente: " + ", ".join(f"#{p}" for p in reemplazados))
+
+    # r13.4: puerta antes del push. Si falla, no se sube nada.
+    if not puerta_de_publicacion(run):
+        run.report.registrar_etapa("publicar", inicio, time.monotonic() - t0, "sin push (fallo la puerta antes del push)")
+        return
 
     if run.dry_run:
         github.abrir_o_actualizar_pr(cfg, run.issue, run.branch, cp_summary(run), dry_run=True, draft=draft,

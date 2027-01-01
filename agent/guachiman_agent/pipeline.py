@@ -4,7 +4,7 @@ Este archivo existe para que cualquiera (por ejemplo, alumnos de AI Engineering)
 entender el flujo completo sin bucear en 2.500 líneas: cada paso delega en `etapas.py`."""
 from __future__ import annotations
 
-from . import candado, checkpoints, config, etapas, git_ops, github, mecanicos, prompts, temporales, terminar
+from . import ajustes_r134, candado, checkpoints, config, etapas, git_ops, github, mecanicos, prompts, temporales, terminar
 from .checkpoints import Interrupted
 from .config import AgentError, Config, LABEL_DOING, LABEL_FAIL, SafetyError, log, now_local, redact, tail
 
@@ -19,6 +19,8 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
 
     # 0. Carpeta propia del issue: aunque otra corrida se saltee el candado, no comparte archivos.
     candado.usar_carpeta_del_issue(cfg, n)
+    # 0b. r13.4: si el issue es de formato (gofmt), las limpiezas de espacios no revierten nada.
+    ajustes_r134.marcar_issue_de_formato(cfg, issue)
 
     # 1. Cargar o iniciar checkpoint (retomar ahorra tokens; --restart arranca de cero).
     if restart:
@@ -78,7 +80,12 @@ def procesar_issue(cfg: Config, issue: dict, state: dict, dry_run: bool, restart
             etapas.sin_cambios(run, "Aider no modifico ningun archivo")
         else:
             etapas.etapa_verificar(run)
-            etapas.etapa_publicar(run)
+            # r13.4: si la verificacion (o el alcance de archivos) sigue fallando despues de los
+            # intentos de arreglo, NO publicamos: no se pushea codigo roto ni fuera de alcance.
+            if run.failure is not None and not run.dry_run:
+                ajustes_r134.no_publicar_por_verificacion(run)
+            else:
+                etapas.etapa_publicar(run)
     except SafetyError:
         raise
     except Interrupted as e:

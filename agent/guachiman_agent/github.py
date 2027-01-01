@@ -605,10 +605,15 @@ def arreglar_ci(cfg: Config, w: dict, failed: list[dict], dry_run: bool) -> None
            + f"Failing CI log:\n```\n{log_text}\n```")
     aider.implementar(cfg, issue, msg, deadline, f"ci-fix-{w['ci_attempts']}", files=fix_files)
     ok, out = verificacion.verificar(cfg, deadline)
-    if not ok:
-        log(cfg, "la verificacion local sigue fallando; igual subo el intento para que el CI lo confirme" if changed_files(cfg) else "Aider no cambio nada")
     commit_cambios(cfg, branch, f"fix: arreglar CI del PR #{w.get('pr')} (agente local)")
     if commits_ahead(cfg) == 0:
+        return
+    # r13.4: tampoco subimos un arreglo de CI que no pasa la puerta antes del push.
+    from . import ajustes_r134
+    if ok:
+        ok, out = ajustes_r134.verificar_antes_de_push(cfg, deadline)
+    if not ok:
+        log(cfg, f"el arreglo del CI del PR #{w.get('pr')} no pasa la verificacion local; NO lo pusheo")
         return
     push_rama(cfg, branch, dry_run)
     w["sha"] = git(cfg, "rev-parse", "HEAD").stdout.strip()

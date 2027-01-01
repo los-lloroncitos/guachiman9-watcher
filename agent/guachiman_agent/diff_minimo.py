@@ -63,6 +63,11 @@ def limpiar_diff_minimo(cfg: Config) -> list[str]:
 
     Devuelve la lista de archivos corregidos. No toca archivos nuevos (no tienen base)
     ni archivos que no son Go."""
+    from . import ajustes_r134
+    if ajustes_r134.conservar_formato(cfg):
+        # r13.4: en un issue de formato (gofmt) los hunks de solo espacios son el objetivo, no ruido.
+        log(cfg, "diff minimo: el issue es de formato; conservo los cambios que son solo espacios")
+        return []
     corregidos: list[str] = []
     base_ref = f"origin/{cfg.base_branch}"
     for rel in archivos_en_rama_raw(cfg):

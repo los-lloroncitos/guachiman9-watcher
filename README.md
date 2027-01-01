@@ -997,6 +997,60 @@ y el agente no le pide a Aider cambios de código por ese problema. Esto no evit
 si el volumen de datos no tiene espacio, hay que liberar espacio antes de volver a ejecutar el agente.
 Para instalar este cambio hay que reconstruir la imagen del agente (`docker compose up -d --build agent`).
 
+### Ajustes del backlog de enero (r13.4)
+
+Cuatro ajustes aprobados por Samuel para los issues de enero. El código nuevo está en
+`agent/guachiman_agent/ajustes_r134.py`.
+
+```mermaid
+flowchart TD
+    A["Aider implementa o aplica decisiones"] --> B["verificar: gofmt -l, go vet ./...,<br/>go test ./..., go build y smoke"]
+    B --> C{"¿el issue tiene sección<br/>'Archivos probables'?"}
+    C -->|no| E
+    C -->|sí| D{"¿el diff toca solo esos archivos<br/>o sus _test.go vecinos?"}
+    D -->|no| F["revertir lo que está fuera de alcance<br/>y pedirle el arreglo a Aider"]
+    D -->|sí| E["limpieza de símbolos sin uso y gofmt final"]
+    F --> G{"¿quedan intentos<br/>de arreglo?"}
+    G -->|sí| B
+    G -->|no| X["NO hay push ni PR nuevo.<br/>agente:fallo. Si ya hay PR,<br/>nota en su cuerpo"]
+    E --> H["puerta antes del push:<br/>alcance + go vet ./... + go test<br/>de los paquetes tocados"]
+    H -->|falla| G
+    H -->|OK| P["push y abrir o actualizar el PR"]
+    P --> T["terminar: diff mínimo<br/>(salvo issue de formato), capturas, CI"]
+    T --> Q{"¿el diff mínimo cambió algo?"}
+    Q -->|sí| R["puerta antes del push otra vez"]
+    R -->|falla| U["deshacer el diff mínimo, sin push"]
+    R -->|OK| V["push del diff mínimo"]
+```
+
+1. **Issue de formato (gofmt).** El diff mínimo (r13) y la limpieza de ruido de formato revertían los
+   cambios que eran solo espacios. Si el issue pide justamente formatear, eso borraba el trabajo.
+   Ahora esas dos limpiezas no tocan nada cuando el issue es de formato. Se detecta de dos maneras:
+   - por label: `agente:formato` o `formato`;
+   - por título: empieza con `chore(style)` o contiene `gofmt` (sin importar mayúsculas).
+2. **Clon por issue (#287).** Ya estaba desde antes en `candado.py`: `usar_carpeta_del_issue` hace que
+   cada issue trabaje en `data/agent/work/issue-<n>`, y `git_ops.ensure_clone` crea ese clon (copiando
+   el clon compartido viejo si existe). Lo cubre `test_cada_issue_usa_su_propia_carpeta`.
+3. **Verificar antes de cada push.** Antes, el commit WIP se subía apenas terminaba Aider, antes de
+   verificar. Ahora `guardar_wip` solo commitea en el clon local del issue. Justo antes del push de
+   `etapa_publicar` (primera apertura y rondas de decisiones) y del push del diff mínimo en la etapa
+   de terminar, corre la **puerta antes del push**: alcance de archivos, `go vet ./...` y `go test` de
+   los paquetes de los `.go` tocados. Si falla, usa los intentos de arreglo que queden en la ronda
+   (`MAX_FIX_ITERATIONS`) pasándole la salida a Aider. Si sigue fallando, **no se pushea**: el issue
+   recibe `agente:fallo` y se le saca `agente:en-curso`. En una ronda de decisiones, el PR queda como
+   estaba en GitHub y se agrega una nota al final de su cuerpo. El arreglo de CI (`arreglar_ci`)
+   tampoco sube un intento que no pasa la puerta. Los errores de disco o de solo lectura (r13.3) siguen
+   sin pedirle cambios de código a Aider.
+   - Cambio de comportamiento: antes, una verificación fallida abría un PR en borrador con el código
+     roto. Ahora no hay push ni PR nuevo en ese caso.
+4. **Alcance de archivos.** Si la spec del issue tiene una sección "Archivos probables" (encabezado
+   markdown, línea en negrita o `Archivos probables:`, con o sin tildes), se leen las rutas de su lista,
+   entre backticks o en texto plano. Después de verificar, si el diff toca otro archivo, se registra en
+   el log, se revierte ese archivo a como estaba en la base (o se borra si era nuevo) y se le pide a
+   Aider que lo corrija si quedan intentos. Se permiten los `_test.go` vecinos de un archivo listado
+   (misma carpeta y mismo nombre) y los tests que la spec liste. Si la spec no tiene la sección, no se
+   controla y queda escrito en el log.
+
 ### Pruebas
 
 ```bash

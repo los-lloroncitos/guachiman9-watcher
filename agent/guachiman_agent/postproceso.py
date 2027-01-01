@@ -253,6 +253,11 @@ def detectar_y_limpiar_ruido_formato(cfg: Config, paths: list[str] | None = None
     - Si un archivo solo cambio espacios/formato (0 lineas reales con -w), lo revertimos a la base.
     - Si tiene cambios reales pero >75% del diff (>=40 lineas) es puro ruido de formato, devolvemos
       una advertencia para que el PR quede en borrador con ese motivo."""
+    from . import ajustes_r134
+    if ajustes_r134.conservar_formato(cfg):
+        # r13.4: en un issue de formato (gofmt) los cambios de solo espacios SON el trabajo pedido.
+        log(cfg, "formato: el issue es de formato; no revierto archivos que solo cambian espacios")
+        return []
     targets = paths if paths is not None else archivos_en_rama_raw(cfg)
     warnings: list[str] = []
     for rel in targets:
